@@ -1,0 +1,131 @@
+<!--
+    Atelier — warm editorial stone & cream instrument panel.
+    Calm porcelain cards (#FBF9F5) over warm parchment (#F3EFE7), crisp stone
+    hairlines, deep charcoal primary actions (#242529), and a high-contrast dark
+    editor block (#22252A) for code diffs and shell commands.
+
+    Same key set as Themes/Island.xaml — ThemeTests enforces parity.
+-->
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+    <!-- ===================== Fonts ===================== -->
+    <FontFamily x:Key="UiFontFamily">Segoe UI Variable Text, Segoe UI</FontFamily>
+    <FontFamily x:Key="MonoFontFamily">Cascadia Mono, Consolas, Courier New</FontFamily>
+
+    <!-- ===================== Shape ===================== -->
+    <CornerRadius x:Key="PanelCornerRadius">0,0,14,14</CornerRadius>
+    <CornerRadius x:Key="CardCornerRadius">12</CornerRadius>
+    <CornerRadius x:Key="ButtonCornerRadius">8</CornerRadius>
+    <CornerRadius x:Key="ChipCornerRadius">6</CornerRadius>
+    <CornerRadius x:Key="CodeCornerRadius">8</CornerRadius>
+    <CornerRadius x:Key="CountChipCornerRadius">6</CornerRadius>
+    <CornerRadius x:Key="PillCornerRadius">10</CornerRadius>
+    <Thickness x:Key="PanelPaddingThickness">0</Thickness>
+
+    <!-- ===================== Surfaces ===================== -->
+    <SolidColorBrush x:Key="PanelBgBrush" Color="#FAF3EFE7"/>
+    <SolidColorBrush x:Key="PanelShadowCasterBrush" Color="#FFF3EFE7"/>
+    <SolidColorBrush x:Key="PanelBorderBrush" Color="#FFD8D1C4"/>
+    <SolidColorBrush x:Key="CardBgBrush" Color="#FFFBF9F5"/>
+    <SolidColorBrush x:Key="CardBorderBrush" Color="#FFDDD6C9"/>
+    <SolidColorBrush x:Key="CardHoverBrush" Color="#FFF1ECE2"/>
+    <!-- Dark editor surface on top of the warm stone panel for diffs & commands. -->
+    <SolidColorBrush x:Key="CodeBgBrush" Color="#FF22252A"/>
+    <SolidColorBrush x:Key="RowSeparatorBrush" Color="#FFECE6DB"/>
+    <SolidColorBrush x:Key="SessionRowBgBrush" Color="#00000000"/>
+    <Thickness x:Key="SessionRowBorderThickness">0,0,0,1</Thickness>
+    <Thickness x:Key="SessionRowPadding">12,8,12,8</Thickness>
+    <Thickness x:Key="SessionRowMargin">0</Thickness>
+
+    <!-- ===================== Ink ===================== -->
+    <SolidColorBrush x:Key="TextPrimaryBrush" Color="#FF1D1C1A"/>
+    <SolidColorBrush x:Key="TextSecondaryBrush" Color="#FF5C5852"/>
+    <SolidColorBrush x:Key="TextTertiaryBrush" Color="#FF8C867D"/>
+
+    <SolidColorBrush x:Key="AccentAmberBrush" Color="#FFC86D14"/>
+    <SolidColorBrush x:Key="AccentYellowBrush" Color="#FFD97706"/>
+    <SolidColorBrush x:Key="AccentOrangeBrush" Color="#FFDC6803"/>
+    <SolidColorBrush x:Key="AccentTealBrush" Color="#FF7C3AED"/>
+    <SolidColorBrush x:Key="AccentGreenBrush" Color="#FF16874B"/>
+    <SolidColorBrush x:Key="AccentRedBrush" Color="#FFD93829"/>
+
+    <!-- ===================== Status palette ===================== -->
+    <SolidColorBrush x:Key="StatusWorkingBrush"  Color="#FF2563EB"/>
+    <SolidColorBrush x:Key="StatusNeedsYouBrush" Color="#FFD97706"/>
+    <SolidColorBrush x:Key="StatusFinishedBrush" Color="#FF16874B"/>
+    <SolidColorBrush x:Key="StatusPromptBrush"   Color="#FFD97706"/>
+    <SolidColorBrush x:Key="StatusIdleBrush"     Color="#FF7C766E"/>
+
+    <!-- Diff tints sit on the dark #22252A code block. -->
+    <SolidColorBrush x:Key="DiffAddBgBrush" Color="#2622C55E"/>
+    <SolidColorBrush x:Key="DiffDelBgBrush" Color="#26F87171"/>
+    <SolidColorBrush x:Key="DiffGutterBrush" Color="#FF7C8492"/>
+
+    <!-- ===================== Buttons ===================== -->
+    <SolidColorBrush x:Key="BtnDenyBgBrush" Color="#FFF5F1E9"/>
+    <SolidColorBrush x:Key="BtnDenyBorderBrush" Color="#FFD6CFC2"/>
+    <SolidColorBrush x:Key="BtnDenyHoverBrush" Color="#FFEBE5DA"/>
+    <SolidColorBrush x:Key="BtnDenyPressedBrush" Color="#FFE2DACD"/>
+    <!-- Primary action: deep charcoal block with crisp white ink. -->
+    <SolidColorBrush x:Key="BtnAllowBgBrush" Color="#FF242529"/>
+    <SolidColorBrush x:Key="BtnAllowHoverBrush" Color="#FF32343A"/>
+    <SolidColorBrush x:Key="BtnAllowPressedBrush" Color="#FF18191C"/>
+    <SolidColorBrush x:Key="BtnAllowFgBrush" Color="#FFFFFFFF"/>
+
+    <SolidColorBrush x:Key="KbdBgBrush" Color="#FFEEE9DF"/>
+    <SolidColorBrush x:Key="KbdBorderBrush" Color="#FFD9D2C5"/>
+    <SolidColorBrush x:Key="KbdOnLightBgBrush" Color="#1FFFFFFF"/>
+    <SolidColorBrush x:Key="KbdOnLightBorderBrush" Color="#33FFFFFF"/>
+    <SolidColorBrush x:Key="KbdOnLightFgBrush" Color="#FFE4E4E7"/>
+
+    <SolidColorBrush x:Key="OptionBgBrush" Color="#FFF4F0E8"/>
+    <SolidColorBrush x:Key="OptionHoverBrush" Color="#FFECE6DA"/>
+    <SolidColorBrush x:Key="OptionPressedBrush" Color="#FFE3DCCE"/>
+    <SolidColorBrush x:Key="SegmentCheckedBgBrush" Color="#FF242529"/>
+    <SolidColorBrush x:Key="SegmentCheckedFgBrush" Color="#FFFFFFFF"/>
+
+    <SolidColorBrush x:Key="ScrollThumbBrush" Color="#445C5852"/>
+
+    <!-- ===================== Agent identity ===================== -->
+    <SolidColorBrush x:Key="AgentClaudeBrush" Color="#FFD96B38"/>
+    <SolidColorBrush x:Key="AgentCodexBrush" Color="#FF242529"/>
+    <SolidColorBrush x:Key="AgentAntigravityBrush" Color="#FF2563EB"/>
+    <SolidColorBrush x:Key="AgentCursorBrush" Color="#FF1D1C1A"/>
+    <SolidColorBrush x:Key="AgentOpenCodeBrush" Color="#FF7C3AED"/>
+    <SolidColorBrush x:Key="AgentGenericBrush" Color="#FF7C766E"/>
+
+    <SolidColorBrush x:Key="AccentYouBrush" Color="#FFD97706"/>
+
+    <SolidColorBrush x:Key="TextBrightBrush" Color="#FF141311"/>
+    <SolidColorBrush x:Key="TextSubtleBrush" Color="#FF4A4640"/>
+    <SolidColorBrush x:Key="TextFaintBrush" Color="#FFA8A298"/>
+
+    <SolidColorBrush x:Key="InnerRuleBrush" Color="#FFE4DECf"/>
+    <SolidColorBrush x:Key="KickerBgBrush" Color="#FFEBE5D9"/>
+    <SolidColorBrush x:Key="RowWaitingBrush" Color="#FFFCF5E8"/>
+
+    <SolidColorBrush x:Key="SuccessTextBrush" Color="#FF15803D"/>
+    <SolidColorBrush x:Key="DangerTextBrush" Color="#FFC9302C"/>
+
+    <!-- ===================== Brutalist chrome (Atari no-ops) ===================== -->
+    <SolidColorBrush x:Key="HardShadowBrush" Color="#00000000"/>
+    <Thickness x:Key="HardShadowOffset">0</Thickness>
+    <Thickness x:Key="CardBorderThickness">1</Thickness>
+    <Thickness x:Key="OutlineThickness">1</Thickness>
+    <Thickness x:Key="PanelBorderThickness">1,0,1,1</Thickness>
+    <Visibility x:Key="TiledVisibility">Collapsed</Visibility>
+    <Visibility x:Key="BareVisibility">Visible</Visibility>
+    <Visibility x:Key="LeadAgentMarkVisibility">Visible</Visibility>
+    <Visibility x:Key="CollapsedLeadStatusVisibility">Visible</Visibility>
+    <Thickness x:Key="CountItemMargin">10,0,0,0</Thickness>
+    <FontWeight x:Key="TitleFontWeight">SemiBold</FontWeight>
+
+    <!-- Soft elevated shadow matching the warm editorial surface. -->
+    <DropShadowEffect x:Key="PanelShadowEffect" Color="#FF12141A" Opacity="0.22" BlurRadius="22" ShadowDepth="6" Direction="270"/>
+    <TranslateTransform x:Key="PanelShadowTransform"/>
+
+    <SolidColorBrush x:Key="TileInkBrush" Color="#FF1D1C1A"/>
+    <Thickness x:Key="ToggleKnobInset">3</Thickness>
+
+</ResourceDictionary>

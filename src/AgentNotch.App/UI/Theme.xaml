@@ -60,6 +60,15 @@
     <ui:PromptVerbConverter x:Key="PromptVerb"/>
     <ui:PromptTargetConverter x:Key="PromptTarget"/>
 
+    <!-- Atelier theme converters (see AtelierConverters.cs). -->
+    <ui:AtelierStatusLabelConverter x:Key="AtelierStatusLabel"/>
+    <ui:AtelierStatusPillBgConverter x:Key="AtelierStatusPillBg"/>
+    <ui:AtelierStatusPillFgConverter x:Key="AtelierStatusPillFg"/>
+    <ui:AtelierPrimaryUsageConverter x:Key="AtelierPrimaryUsage"/>
+    <ui:AtelierUsageLabelConverter x:Key="AtelierUsageLabel"/>
+    <ui:AtelierProgressWidthConverter x:Key="AtelierProgressWidth"/>
+    <ui:AtelierUsageBarBrushConverter x:Key="AtelierUsageBarBrush"/>
+
     <!-- Chip on a session row: which agent, and which app it runs in. -->
     <Style x:Key="RowChipStyle" TargetType="{x:Type Border}">
         <Setter Property="Background" Value="{DynamicResource KbdBgBrush}"/>

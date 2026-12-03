@@ -267,7 +267,9 @@ public sealed class ThemeVisibilityConverter : IValueConverter
         var theme = ThemeManager.Normalize(value as string);
         var requested = parameter as string;
         return (string.Equals(theme, requested, StringComparison.Ordinal)
-                || (theme != ThemeManager.Console && requested == ThemeManager.Island))
+                || (theme != ThemeManager.Console
+                    && theme != ThemeManager.Atelier
+                    && requested == ThemeManager.Island))
             ? Visibility.Visible
             : Visibility.Collapsed;
     }

@@ -50,16 +50,30 @@ public sealed class AntigravityClient : IDisposable
     /// <summary>Non-working trajectories idle longer than this are leftovers — drop them.</summary>
     private static readonly TimeSpan TaskKeep = TimeSpan.FromMinutes(10);
 
+    // Loopback-only HTTP client: never route 127.0.0.1 RPC calls through a system/env HTTP proxy.
     private static readonly HttpClient Http = new(new SocketsHttpHandler
     {
+        UseProxy = false,
         PooledConnectionLifetime = TimeSpan.FromMinutes(2),
         PooledConnectionIdleTimeout = TimeSpan.FromSeconds(30),
     }) { Timeout = TimeSpan.FromSeconds(8) };
 
+    // Loopback-only HTTPS client for language_server endpoints serving a self-signed cert on 127.0.0.1.
+    private static readonly HttpClient HttpsHttp = new(new SocketsHttpHandler
+    {
+        UseProxy = false,
+        PooledConnectionLifetime = TimeSpan.FromMinutes(2),
+        PooledConnectionIdleTimeout = TimeSpan.FromSeconds(30),
+        SslOptions =
+        {
+            RemoteCertificateValidationCallback = (_, _, _, _) => true,
+        },
+    }) { Timeout = TimeSpan.FromSeconds(8) };
+
     private readonly object _gate = new();
     private volatile IReadOnlyList<AgentSession> _latest = Array.Empty<AgentSession>();
-    private (string Token, int[] Ports)? _server;
-    private int _lastGoodPort;
+    private (List<(string Token, string Source)> Tokens, int[] Ports)? _server;
+    private (string Token, string Source, int Port, bool UseHttps)? _activeEndpoint;
     private DateTime _serverCheckedUtc = DateTime.MinValue;
     private DateTime _lastAttemptUtc = DateTime.MinValue;
     private DateTime _quotasLastFetchedUtc = DateTime.MinValue;
@@ -68,6 +82,8 @@ public sealed class AntigravityClient : IDisposable
     private volatile IReadOnlyList<UsageWindow> _argonUsage = Array.Empty<UsageWindow>();
     private volatile IReadOnlyDictionary<string, string> _modelLabels = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
     internal static volatile IReadOnlyList<UsageWindow> SharedGeminiUsage = Array.Empty<UsageWindow>();
+    private string? _lastRpcDiagLog;
+    private string? _lastBrainDiagLog;
 
     /// <summary>Latest Gemini usage windows for use across providers (e.g. OpenCode with Gemini).</summary>
     public static IReadOnlyList<UsageWindow> LatestGeminiUsage => SharedGeminiUsage;
@@ -114,40 +130,129 @@ public sealed class AntigravityClient : IDisposable
     {
         try
         {
-            var server = GetServer();
-            if (server is { } srv)
-            {
-                // Probe the last working port first so we don't pay failed-port roundtrips every 1.5s.
-                int preferred = _lastGoodPort;
-                IEnumerable<int> orderedPorts = preferred > 0 && Array.IndexOf(srv.Ports, preferred) >= 0
-                    ? srv.Ports.OrderByDescending(p => p == preferred)
-                    : srv.Ports;
+            bool rpcConnected = false;
 
-                foreach (var port in orderedPorts)
+            // Fast path: reuse last verified (token, port, scheme) without probing other ports/tokens.
+            if (_activeEndpoint is { } active)
+            {
+                var (fastResp, _) = await CallRpcWithDiagAsync(active.Port, active.Token, RpcPath, active.UseHttps).ConfigureAwait(false);
+                if (fastResp is { } okResp && IsValidTrajectoriesResponse(okResp))
                 {
-                    if (_disposed) return;
-                    if (await FetchTrajectoriesAsync(port, srv.Token).ConfigureAwait(false) is { } response)
+                    rpcConnected = true;
+                    await RefreshQuotasAndConfigsAsync(active.Port, active.Token, active.UseHttps).ConfigureAwait(false);
+                    var tasks = MapTrajectories(okResp, DateTime.UtcNow);
+                    if (tasks.Count > 0)
                     {
-                        _lastGoodPort = port;
-                        await RefreshQuotasAndConfigsAsync(port, srv.Token).ConfigureAwait(false);
-                        var tasks = MapTrajectories(response, DateTime.UtcNow);
-                        if (tasks.Count > 0)
-                        {
-                            _latest = tasks;
-                            Refreshed?.Invoke();
-                            return;
-                        }
-                        break; // RPC responded cleanly on the active port; no need to probe other ports
+                        var first = tasks[0];
+                        LogRpcDiagOnce($"antigravity: rpc ok port={active.Port} https={active.UseHttps} token={active.Source} tasks={tasks.Count} first=[proj={first.ProjectName} model={first.Model} tokens={first.TokensSpent} usage={first.Usage.Count}]");
+                        _latest = tasks;
+                        Refreshed?.Invoke();
+                        return;
                     }
+                    LogRpcDiagOnce($"antigravity: rpc empty port={active.Port} https={active.UseHttps} token={active.Source} usage={_geminiUsage.Count}");
+                }
+                else
+                {
+                    _activeEndpoint = null;
+                }
+            }
+
+            if (!rpcConnected)
+            {
+                var server = GetServer();
+                if (server is { } srv)
+                {
+                    var probeNotes = new List<string>(srv.Ports.Length);
+                    var rpcPorts = new List<(int Port, bool UseHttps)>();
+
+                    // Pass 1: try the primary token across all listening ports, recording any port that
+                    // speaks Connect RPC (even if it answered 401 unauthenticated with the first token).
+                    var primary = srv.Tokens[0];
+                    foreach (var port in srv.Ports)
+                    {
+                        if (_disposed) return;
+                        var (hit, note, authPort) = await ProbePortAsync(port, primary.Token).ConfigureAwait(false);
+                        if (hit is { } ok)
+                        {
+                            rpcConnected = true;
+                            _activeEndpoint = (primary.Token, primary.Source, port, ok.UseHttps);
+                            await RefreshQuotasAndConfigsAsync(port, primary.Token, ok.UseHttps).ConfigureAwait(false);
+                            var tasks = MapTrajectories(ok.Response, DateTime.UtcNow);
+                            if (tasks.Count > 0)
+                            {
+                                var first = tasks[0];
+                                LogRpcDiagOnce($"antigravity: rpc ok port={port} https={ok.UseHttps} token={primary.Source} tasks={tasks.Count} first=[proj={first.ProjectName} model={first.Model} tokens={first.TokensSpent} usage={first.Usage.Count}]");
+                                _latest = tasks;
+                                Refreshed?.Invoke();
+                                return;
+                            }
+                            LogRpcDiagOnce($"antigravity: rpc empty port={port} https={ok.UseHttps} token={primary.Source} usage={_geminiUsage.Count}");
+                            break;
+                        }
+                        if (authPort is { } ap) rpcPorts.Add(ap);
+                        probeNotes.Add($"{port}:{note}");
+                    }
+
+                    // Pass 2: if a Connect RPC port answered 401 with the first token, try remaining candidate tokens on those ports only.
+                    if (!rpcConnected && rpcPorts.Count > 0 && srv.Tokens.Count > 1)
+                    {
+                        for (int ti = 1; ti < srv.Tokens.Count && !rpcConnected; ti++)
+                        {
+                            var cand = srv.Tokens[ti];
+                            foreach (var (port, useHttps) in rpcPorts)
+                            {
+                                if (_disposed) return;
+                                var (resp, _) = await CallRpcWithDiagAsync(port, cand.Token, RpcPath, useHttps).ConfigureAwait(false);
+                                if (resp is { } okResp && IsValidTrajectoriesResponse(okResp))
+                                {
+                                    rpcConnected = true;
+                                    _activeEndpoint = (cand.Token, cand.Source, port, useHttps);
+                                    await RefreshQuotasAndConfigsAsync(port, cand.Token, useHttps).ConfigureAwait(false);
+                                    var tasks = MapTrajectories(okResp, DateTime.UtcNow);
+                                    if (tasks.Count > 0)
+                                    {
+                                        var first = tasks[0];
+                                        LogRpcDiagOnce($"antigravity: rpc ok port={port} https={useHttps} token={cand.Source} tasks={tasks.Count} first=[proj={first.ProjectName} model={first.Model} tokens={first.TokensSpent} usage={first.Usage.Count}]");
+                                        _latest = tasks;
+                                        Refreshed?.Invoke();
+                                        return;
+                                    }
+                                    LogRpcDiagOnce($"antigravity: rpc empty port={port} https={useHttps} token={cand.Source} usage={_geminiUsage.Count}");
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    if (!rpcConnected)
+                    {
+                        LogRpcDiagOnce($"antigravity: rpc unavailable (authPorts={rpcPorts.Count}, fallback=brain)");
+                    }
+                }
+                else
+                {
+                    LogRpcDiagOnce("antigravity: rpc discovery returned null (using brain fallback)");
+                }
+            }
+
+            if (!rpcConnected)
+            {
+                lock (_gate)
+                {
+                    _server = null;
+                    _serverCheckedUtc = DateTime.MinValue;
+                    _activeEndpoint = null;
                 }
             }
 
             // Fallback: if RPC returned empty or was unreachable, scan recent local brain transcripts.
-            if (Interop.ProcessTree.AnyRunning("antigravity", "language_server"))
+            if (IsAntigravityRunning())
             {
                 var fallbackTasks = CollectFromBrainDir(DateTime.UtcNow);
                 if (fallbackTasks.Count > 0)
                 {
+                    var first = fallbackTasks[0];
+                    LogBrainDiagOnce($"antigravity: brain fallback tasks={fallbackTasks.Count} first=[proj={first.ProjectName} model={first.Model} tokens={first.TokensSpent} usage={first.Usage.Count}]");
                     _latest = fallbackTasks;
                     Refreshed?.Invoke();
                     return;
@@ -162,6 +267,7 @@ public sealed class AntigravityClient : IDisposable
             {
                 _server = null;
                 _serverCheckedUtc = DateTime.MinValue;
+                _activeEndpoint = null;
             }
         }
         catch (Exception ex)
@@ -174,8 +280,35 @@ public sealed class AntigravityClient : IDisposable
         }
     }
 
-    /// <summary>Cached (token, ports) endpoint when fresh; otherwise re-discovers.</summary>
-    private (string Token, int[] Ports)? GetServer()
+    private void LogRpcDiagOnce(string message)
+    {
+        if (string.Equals(_lastRpcDiagLog, message, StringComparison.Ordinal)) return;
+        _lastRpcDiagLog = message;
+        AppLog.Write(message);
+    }
+
+    private void LogBrainDiagOnce(string message)
+    {
+        if (string.Equals(_lastBrainDiagLog, message, StringComparison.Ordinal)) return;
+        _lastBrainDiagLog = message;
+        AppLog.Write(message);
+    }
+
+    private static bool IsAntigravityRunning()
+    {
+        if (Interop.ProcessTree.AnyRunning("antigravity", "language_server", "language_server_windows_x64"))
+            return true;
+        foreach (var entry in Interop.ProcessTree.Snapshot().Values)
+        {
+            var name = Interop.ProcessTree.TrimExe(entry.ExeFile);
+            if (name.StartsWith("language_server", StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
+    }
+
+    /// <summary>Cached (tokens, ports) endpoint when fresh; otherwise re-discovers.</summary>
+    private (List<(string Token, string Source)> Tokens, int[] Ports)? GetServer()
     {
         lock (_gate)
         {
@@ -191,47 +324,97 @@ public sealed class AntigravityClient : IDisposable
         return discovered;
     }
 
-    private static Task<JsonElement?> FetchTrajectoriesAsync(int port, string token)
-        => CallRpcAsync(port, token, RpcPath);
+    private static async Task<((JsonElement Response, bool UseHttps)? Hit, string Note, (int Port, bool UseHttps)? AuthPort)> ProbePortAsync(
+        int port, string token)
+    {
+        var (first, note1) = await CallRpcWithDiagAsync(port, token, RpcPath, useHttps: false).ConfigureAwait(false);
+        if (first is { } r1 && IsValidTrajectoriesResponse(r1))
+            return ((r1, false), "ok", null);
 
-    private static async Task<JsonElement?> CallRpcAsync(int port, string token, string path, string jsonPayload = "{}")
+        (int Port, bool UseHttps)? authPort = null;
+        if (note1.Contains("unauthenticated", StringComparison.OrdinalIgnoreCase))
+            authPort = (port, false);
+
+        // Only try HTTPS when HTTP said it's an HTTPS server or failed transport.
+        if (note1.Contains("HTTPS server", StringComparison.OrdinalIgnoreCase)
+            || note1.StartsWith("HttpRequestException", StringComparison.Ordinal))
+        {
+            var (second, note2) = await CallRpcWithDiagAsync(port, token, RpcPath, useHttps: true).ConfigureAwait(false);
+            if (second is { } r2 && IsValidTrajectoriesResponse(r2))
+                return ((r2, true), "ok", null);
+            if (note2.Contains("unauthenticated", StringComparison.OrdinalIgnoreCase))
+                authPort ??= (port, true);
+            return (null, $"http={note1}/https={note2}", authPort);
+        }
+
+        return (null, $"http={note1}", authPort);
+    }
+
+    private static bool IsValidTrajectoriesResponse(JsonElement root)
+    {
+        if (FirstContainer(root, 0) is not null) return true;
+        // Proto3 JSON omits empty repeated/map fields, so an empty 200 OK response is "{}".
+        return root.ValueKind == JsonValueKind.Object && !root.EnumerateObject().MoveNext();
+    }
+
+    private static async Task<JsonElement?> CallRpcAsync(
+        int port, string token, string path, bool useHttps = false, string jsonPayload = "{}")
+    {
+        var (doc, _) = await CallRpcWithDiagAsync(port, token, path, useHttps, jsonPayload).ConfigureAwait(false);
+        return doc;
+    }
+
+    private static async Task<(JsonElement? Doc, string Note)> CallRpcWithDiagAsync(
+        int port, string token, string path, bool useHttps = false, string jsonPayload = "{}")
     {
         try
         {
+            var scheme = useHttps ? "https" : "http";
+            var client = useHttps ? HttpsHttp : Http;
             var content = new StringContent(jsonPayload, Encoding.UTF8);
             content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
             using var request = new HttpRequestMessage(
-                HttpMethod.Post, $"http://127.0.0.1:{port.ToString(CultureInfo.InvariantCulture)}{path}")
+                HttpMethod.Post, $"{scheme}://127.0.0.1:{port.ToString(CultureInfo.InvariantCulture)}{path}")
             {
                 Content = content,
+                Version = useHttps ? new Version(2, 0) : new Version(1, 1),
+                VersionPolicy = HttpVersionPolicy.RequestVersionOrLower,
             };
             request.Headers.TryAddWithoutValidation(CsrfHeader, token);
+            request.Headers.TryAddWithoutValidation("Connect-Protocol-Version", "1");
 
-            using var response = await Http.SendAsync(request).ConfigureAwait(false);
+            using var response = await client.SendAsync(request).ConfigureAwait(false);
             var body = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+            if (!response.IsSuccessStatusCode)
+            {
+                var snippet = CollapseExcerpt(body, 60) ?? "";
+                return (null, $"{(int)response.StatusCode}({snippet})");
+            }
+
             using var doc = JsonDocument.Parse(body);
             var root = doc.RootElement;
             if (root.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined or JsonValueKind.False)
-                return null;
-            return root.Clone();
+                return (null, "empty-json");
+            return (root.Clone(), "200");
         }
-        catch
+        catch (Exception ex)
         {
-            return null;
+            var detail = ex.InnerException?.Message ?? ex.Message;
+            return (null, $"{ex.GetType().Name}({CollapseExcerpt(detail, 60)})");
         }
     }
 
-    private async Task RefreshQuotasAndConfigsAsync(int port, string token)
+    private async Task RefreshQuotasAndConfigsAsync(int port, string token, bool useHttps)
     {
         if (DateTime.UtcNow - _quotasLastFetchedUtc < QuotaRefreshInterval) return;
         _quotasLastFetchedUtc = DateTime.UtcNow;
 
         try
         {
-            var quotaDoc = await CallRpcAsync(port, token, QuotaPath).ConfigureAwait(false);
+            var quotaDoc = await CallRpcAsync(port, token, QuotaPath, useHttps).ConfigureAwait(false);
             if (quotaDoc is { } qRoot) ParseQuotas(qRoot);
 
-            var configDoc = await CallRpcAsync(port, token, ConfigPath).ConfigureAwait(false);
+            var configDoc = await CallRpcAsync(port, token, ConfigPath, useHttps).ConfigureAwait(false);
             if (configDoc is { } cRoot) ParseModelConfigs(cRoot);
         }
         catch (Exception ex)
@@ -247,6 +430,8 @@ public sealed class AntigravityClient : IDisposable
             JsonElement groupsElem = default;
             if (root.TryGetProperty("response", out var resp) && resp.TryGetProperty("groups", out var g1))
                 groupsElem = g1;
+            else if (root.TryGetProperty("quotaSummary", out var qs) && qs.TryGetProperty("groups", out var g3))
+                groupsElem = g3;
             else if (root.TryGetProperty("groups", out var g2))
                 groupsElem = g2;
 
@@ -258,46 +443,40 @@ public sealed class AntigravityClient : IDisposable
 
             foreach (var group in groupsElem.EnumerateArray())
             {
-                var name = FirstString(group, "displayName", "label") ?? "";
+                var name = FirstString(group, "displayName", "label", "name") ?? "";
                 if (!group.TryGetProperty("buckets", out var buckets) || buckets.ValueKind != JsonValueKind.Array)
                     continue;
 
                 foreach (var b in buckets.EnumerateArray())
                 {
-                    var window = FirstString(b, "window") ?? "";
-                    double remaining = 1.0;
-                    if (b.TryGetProperty("remainingFraction", out var rf) && rf.TryGetDouble(out var d))
-                        remaining = d;
-
-                    double usedPct = Math.Clamp(Math.Round((1.0 - remaining) * 100), 0, 100);
-
+                    var window = FirstString(b, "window", "windowName", "period") ?? "";
                     DateTime? resetUtc = null;
-                    if (FirstString(b, "resetTime") is { } rtStr &&
+                    if (FirstString(b, "resetTime", "resetsAt") is { } rtStr &&
                         DateTimeOffset.TryParse(rtStr, CultureInfo.InvariantCulture,
                             DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var dto))
                     {
                         resetUtc = dto.UtcDateTime;
                     }
 
-                    string label = window switch
-                    {
-                        "5h" => "5h",
-                        "weekly" => "7d",
-                        _ => window,
-                    };
+                    double? usedPct = ExtractUsedPercent(b, resetUtc.HasValue);
+                    if (usedPct is null) continue;
+
+                    string label = NormalizeQuotaWindowLabel(window, resetUtc);
 
                     if (name.Contains("Argon", StringComparison.OrdinalIgnoreCase))
                     {
-                        argon.Add(new UsageWindow("Argon", usedPct, resetUtc));
+                        UpsertWindow(argon, new UsageWindow("Argon", usedPct.Value, resetUtc));
                     }
-                    else if (name.Contains("Claude", StringComparison.OrdinalIgnoreCase) ||
-                             name.Contains("GPT", StringComparison.OrdinalIgnoreCase))
+                    else if (name.Contains("Claude", StringComparison.OrdinalIgnoreCase)
+                             || name.Contains("GPT", StringComparison.OrdinalIgnoreCase)
+                             || name.Contains("Anthropic", StringComparison.OrdinalIgnoreCase)
+                             || name.Contains("OpenAI", StringComparison.OrdinalIgnoreCase))
                     {
-                        claudeGpt.Add(new UsageWindow(label, usedPct, resetUtc));
+                        UpsertWindow(claudeGpt, new UsageWindow(label, usedPct.Value, resetUtc));
                     }
-                    else if (name.Contains("Gemini", StringComparison.OrdinalIgnoreCase))
+                    else
                     {
-                        gemini.Add(new UsageWindow(label, usedPct, resetUtc));
+                        UpsertWindow(gemini, new UsageWindow(label, usedPct.Value, resetUtc));
                     }
                 }
             }
@@ -324,11 +503,57 @@ public sealed class AntigravityClient : IDisposable
         }
     }
 
+    private static double? ExtractUsedPercent(JsonElement obj, bool hasResetTime)
+    {
+        if (obj.TryGetProperty("remainingFraction", out var rf) && rf.TryGetDouble(out var rem))
+            return Math.Clamp(Math.Round((1.0 - rem) * 100), 0, 100);
+        if (obj.TryGetProperty("usedFraction", out var uf) && uf.TryGetDouble(out var used))
+            return Math.Clamp(Math.Round(used * 100), 0, 100);
+        if (obj.TryGetProperty("remainingPercent", out var rp) && rp.TryGetDouble(out var remPct))
+            return Math.Clamp(Math.Round(100.0 - remPct), 0, 100);
+        if (obj.TryGetProperty("usedPercent", out var up) && up.TryGetDouble(out var usedPct))
+            return Math.Clamp(Math.Round(usedPct), 0, 100);
+        // Proto3 JSON omits 0.0 float fields (0% remaining == 100% used) when resetTime is present.
+        return hasResetTime ? 100 : null;
+    }
+
+    private static string NormalizeQuotaWindowLabel(string window, DateTime? resetUtc)
+    {
+        var w = window.Trim().ToLowerInvariant();
+        if (w is "5h" or "five_hour" or "5_hour" or "5hr" or "short") return "5h";
+        if (w is "weekly" or "7d" or "seven_day" or "7_day" or "week") return "7d";
+        if (w.Length > 0) return window;
+        if (resetUtc is { } rt)
+        {
+            var remaining = rt - DateTime.UtcNow;
+            if (remaining.TotalHours is > 0 and <= 6.5) return "5h";
+            if (remaining.TotalHours > 24) return "7d";
+        }
+        return "5h";
+    }
+
+    private static void UpsertWindow(List<UsageWindow> list, UsageWindow candidate)
+    {
+        for (int i = 0; i < list.Count; i++)
+        {
+            if (string.Equals(list[i].Label, candidate.Label, StringComparison.OrdinalIgnoreCase))
+            {
+                if (candidate.UsedPct > list[i].UsedPct) list[i] = candidate;
+                return;
+            }
+        }
+        list.Add(candidate);
+    }
+
     internal void ParseModelConfigs(JsonElement root)
     {
         try
         {
             var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var fallbackGemini = new List<UsageWindow>(2);
+            var fallbackClaudeGpt = new List<UsageWindow>(2);
+            var fallbackArgon = new List<UsageWindow>(1);
+
             if (root.TryGetProperty("clientModelConfigs", out var list) && list.ValueKind == JsonValueKind.Array)
             {
                 foreach (var item in list.EnumerateArray())
@@ -345,6 +570,30 @@ public sealed class AntigravityClient : IDisposable
                         if (!string.IsNullOrEmpty(modelId)) map[modelId] = clean;
                         if (!string.IsNullOrEmpty(placeholder)) map[placeholder] = clean;
                     }
+
+                    // Fallback quota extraction when RetrieveUserQuotaSummary is empty or unavailable.
+                    if (item.TryGetProperty("quotaInfo", out var qi) && qi.ValueKind == JsonValueKind.Object)
+                    {
+                        DateTime? resetUtc = null;
+                        if (FirstString(qi, "resetTime", "resetsAt") is { } rtStr &&
+                            DateTimeOffset.TryParse(rtStr, CultureInfo.InvariantCulture,
+                                DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var dto))
+                        {
+                            resetUtc = dto.UtcDateTime;
+                        }
+                        if (ExtractUsedPercent(qi, resetUtc.HasValue) is { } usedPct)
+                        {
+                            var family = (label ?? modelId ?? placeholder ?? "");
+                            var winLabel = NormalizeQuotaWindowLabel(FirstString(qi, "window") ?? "", resetUtc);
+                            if (family.Contains("Argon", StringComparison.OrdinalIgnoreCase))
+                                UpsertWindow(fallbackArgon, new UsageWindow("Argon", usedPct, resetUtc));
+                            else if (family.Contains("Claude", StringComparison.OrdinalIgnoreCase)
+                                     || family.Contains("GPT", StringComparison.OrdinalIgnoreCase))
+                                UpsertWindow(fallbackClaudeGpt, new UsageWindow(winLabel, usedPct, resetUtc));
+                            else
+                                UpsertWindow(fallbackGemini, new UsageWindow(winLabel, usedPct, resetUtc));
+                        }
+                    }
                 }
             }
 
@@ -357,6 +606,22 @@ public sealed class AntigravityClient : IDisposable
             }
 
             if (map.Count > 0) _modelLabels = map;
+
+            if (_geminiUsage.Count == 0 && fallbackGemini.Count > 0)
+            {
+                fallbackGemini.Sort((a, b) => string.CompareOrdinal(a.Label, b.Label));
+                _geminiUsage = fallbackGemini;
+                SharedGeminiUsage = fallbackGemini;
+            }
+            if (_claudeGptUsage.Count == 0 && fallbackClaudeGpt.Count > 0)
+            {
+                fallbackClaudeGpt.Sort((a, b) => string.CompareOrdinal(a.Label, b.Label));
+                _claudeGptUsage = fallbackClaudeGpt;
+            }
+            if (_argonUsage.Count == 0 && fallbackArgon.Count > 0)
+            {
+                _argonUsage = fallbackArgon;
+            }
         }
         catch (Exception ex)
         {
@@ -391,17 +656,21 @@ public sealed class AntigravityClient : IDisposable
 
     // ---------- discovery (process + token + ports) ----------
 
-    private static (string Token, int[] Ports)? DiscoverServer()
+    private static (List<(string Token, string Source)> Tokens, int[] Ports)? DiscoverServer()
     {
         try
         {
-            int pid = FindLanguageServerPid();
-            if (pid == 0) return null;
-            var token = FindCsrfToken(pid);
-            if (string.IsNullOrEmpty(token)) return null;
-            var ports = ListeningLoopbackPorts(pid);
-            if (ports.Length == 0) return null;
-            return (token, ports);
+            var pids = FindLanguageServerPids();
+            if (pids.Count == 0) return null;
+            foreach (var pid in pids)
+            {
+                var ports = ListeningLoopbackPorts(pid);
+                if (ports.Length == 0) continue;
+                var tokens = FindCsrfTokens(pid);
+                if (tokens.Count == 0) continue;
+                return (tokens, ports);
+            }
+            return null;
         }
         catch (Exception ex)
         {
@@ -411,29 +680,30 @@ public sealed class AntigravityClient : IDisposable
     }
 
     /// <summary>
-    /// The newest running language_server that belongs to Antigravity. Reading
-    /// MainModule can fail for elevated processes — such a process is only an
-    /// acceptable candidate when no confirmed Antigravity one exists.
+    /// Running language_server processes belonging to Antigravity (ordered confirmed
+    /// Antigravity-owned first, newest first). Tolerates renamed binaries such as
+    /// language_server_windows_x64.
     /// </summary>
-    private static int FindLanguageServerPid()
+    private static List<int> FindLanguageServerPids()
     {
-        // Antigravity is usually not running at all. The shared process snapshot
-        // answers that for free; only then is the expensive per-process
-        // MainModule/StartTime walk below worth doing.
-        if (!Interop.ProcessTree.AnyRunning("language_server")) return 0;
-
-        int best = 0, fallback = 0;
-        var bestStart = DateTime.MinValue;
-        var fallbackStart = DateTime.MinValue;
-
-        Process[] processes;
-        try { processes = Process.GetProcessesByName("language_server"); }
-        catch { return 0; }
-
-        foreach (var process in processes)
+        var candidatePids = new List<int>();
+        foreach (var (pid, entry) in Interop.ProcessTree.Snapshot())
         {
+            var name = Interop.ProcessTree.TrimExe(entry.ExeFile);
+            if (name.StartsWith("language_server", StringComparison.OrdinalIgnoreCase))
+                candidatePids.Add(pid);
+        }
+        if (candidatePids.Count == 0) return candidatePids;
+
+        var confirmed = new List<(int Pid, DateTime Start)>();
+        var fallback = new List<(int Pid, DateTime Start)>();
+
+        foreach (var pid in candidatePids)
+        {
+            Process? process = null;
             try
             {
+                process = Process.GetProcessById(pid);
                 string? path = null;
                 try { path = process.MainModule?.FileName; }
                 catch { /* elevated or already-exited process — path unknown */ }
@@ -442,39 +712,49 @@ public sealed class AntigravityClient : IDisposable
                 try { start = process.StartTime; } catch { }
 
                 if (path is null)
-                {
-                    if (fallback == 0 || start > fallbackStart) { fallback = process.Id; fallbackStart = start; }
-                }
+                    fallback.Add((pid, start));
                 else if (path.Contains("antigravity", StringComparison.OrdinalIgnoreCase))
-                {
-                    if (best == 0 || start > bestStart) { best = process.Id; bestStart = start; }
-                }
+                    confirmed.Add((pid, start));
             }
             catch { }
             finally
             {
-                try { process.Dispose(); } catch { }
+                try { process?.Dispose(); } catch { }
             }
         }
-        return best != 0 ? best : fallback;
+
+        return confirmed.OrderByDescending(x => x.Start)
+            .Concat(fallback.OrderByDescending(x => x.Start))
+            .Select(x => x.Pid)
+            .ToList();
     }
 
     private static readonly Regex CsrfTokenPattern = new(
-        @"(?:--)?csrf_token[\s=]+([0-9a-fA-F-]+)", RegexOptions.CultureInvariant | RegexOptions.Compiled);
+        @"(?:--)?csrf_token[\s=:\x22]+([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|[0-9a-fA-F-]{16,})",
+        RegexOptions.CultureInvariant | RegexOptions.Compiled);
 
     /// <summary>
-    /// Latest CSRF token: first checks language_server command line via Win32 query;
-    /// falls back to Antigravity's own startup logs (head + tail).
+    /// Candidate CSRF tokens in priority order: live language_server command line first,
+    /// then newest Antigravity startup logs (tail + head, deduplicated).
     /// </summary>
-    private static string? FindCsrfToken(int pid = 0)
+    private static List<(string Token, string Source)> FindCsrfTokens(int pid = 0)
     {
+        var result = new List<(string Token, string Source)>(6);
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+
+        void Add(string token, string source)
+        {
+            if (result.Count >= 6 || string.IsNullOrEmpty(token)) return;
+            if (seen.Add(token)) result.Add((token, source));
+        }
+
         if (pid > 0)
         {
             var cmd = Interop.ProcessTree.GetCommandLine(pid);
             if (!string.IsNullOrEmpty(cmd))
             {
                 var match = CsrfTokenPattern.Match(cmd);
-                if (match.Success) return match.Groups[1].Value;
+                if (match.Success) Add(match.Groups[1].Value, $"cmdline(pid={pid})");
             }
         }
 
@@ -503,20 +783,23 @@ public sealed class AntigravityClient : IDisposable
 
         foreach (var log in logs.OrderByDescending(SafeLastWriteUtc))
         {
-            var head = ReadHeadText(log.FullName);
-            if (head is not null)
-            {
-                var matches = CsrfTokenPattern.Matches(head);
-                if (matches.Count > 0) return matches[^1].Groups[1].Value;
-            }
+            if (result.Count >= 6) break;
             var tail = ReadTailText(log.FullName);
             if (tail is not null)
             {
                 var matches = CsrfTokenPattern.Matches(tail);
-                if (matches.Count > 0) return matches[^1].Groups[1].Value;
+                for (int i = matches.Count - 1; i >= 0 && result.Count < 6; i--)
+                    Add(matches[i].Groups[1].Value, $"log-tail({log.Name})");
+            }
+            var head = ReadHeadText(log.FullName);
+            if (head is not null)
+            {
+                var matches = CsrfTokenPattern.Matches(head);
+                for (int i = matches.Count - 1; i >= 0 && result.Count < 6; i--)
+                    Add(matches[i].Groups[1].Value, $"log-head({log.Name})");
             }
         }
-        return null;
+        return result;
     }
 
     private static DateTime SafeLastWriteUtc(FileInfo file)
@@ -690,11 +973,13 @@ public sealed class AntigravityClient : IDisposable
         public string? Message;
         public string? Cwd;
         public string? Model;
+        public long TokensSpent;
+        public DateTime? StartedUtc;
         public DateTime? TimestampUtc;
     }
 
     private static readonly Regex ModelSelectionPattern = new(
-        @"Model Selection from .*? to (.*?)(?:\.|\r|\n|\\n)",
+        @"Model Selection(?:`|\\u0060)?\s+from\s+.*?\s+to\s+(.*?)(?:\.|\r|\n|\\n)",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
 
     private readonly record struct TranscriptCacheEntry(DateTime MtimeUtc, long Size, TranscriptInfo Info);
@@ -703,22 +988,29 @@ public sealed class AntigravityClient : IDisposable
         new(StringComparer.OrdinalIgnoreCase);
 
     private const int TranscriptTailBytes = 256 * 1024;
+    private const int TokenScanWindowBytes = 256 * 1024;
+    private static readonly byte[] OutputTokensKey = Encoding.UTF8.GetBytes("\"output_tokens\"");
+    private static readonly byte[] InputTokensKey = Encoding.UTF8.GetBytes("\"input_tokens\"");
 
     private static readonly string BrainDir = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
         ".gemini", "antigravity", "brain");
 
     /// <summary>
-    /// Reads the tail of a conversation's transcript.jsonl to discover the live step:
-    /// questions asked by the model (ask_question -> NeedsYou), pending tool calls,
-    /// or final answers. Also detects the model selected by the user.
-    /// Memoized on (mtime, size) so historical transcripts aren't re-read every 1.5s.
+    /// Reads a conversation's transcript.jsonl to discover the live step:
+    /// questions asked by the model (ask_question -> NeedsYou), active tool calls,
+    /// final answers, model, workspace/project root, start time, and token spend.
+    /// Memoized on (mtime, size) so unchanged transcripts aren't re-read every 1.5s.
     /// </summary>
     public static TranscriptInfo InspectTranscript(string? conversationId)
     {
         if (string.IsNullOrEmpty(conversationId)) return default;
         var transcriptPath = Path.Combine(BrainDir, conversationId, ".system_generated", "logs", "transcript.jsonl");
+        return InspectTranscriptFile(transcriptPath);
+    }
 
+    internal static TranscriptInfo InspectTranscriptFile(string transcriptPath)
+    {
         DateTime mtimeUtc;
         long size;
         try
@@ -744,7 +1036,7 @@ public sealed class AntigravityClient : IDisposable
         return info;
     }
 
-    private static TranscriptInfo ParseTranscriptTail(string transcriptPath)
+    internal static TranscriptInfo ParseTranscriptTail(string transcriptPath)
     {
         try
         {
@@ -754,182 +1046,181 @@ public sealed class AntigravityClient : IDisposable
             var lines = tail.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
             if (lines.Length == 0) return default;
 
+            SessionStatus? status = null;
+            string? activeTool = null;
+            string? activeTarget = null;
+            string? activeMessage = null;
+            bool needWorkingActivity = false;
+            DateTime? latestTimestampUtc = null;
             string? detectedCwd = null;
+            string? fallbackCwd = null;
             string? detectedModel = null;
+            string? detectedRawModel = null;
 
             for (int i = lines.Length - 1; i >= 0; i--)
             {
                 var line = lines[i];
                 if (!line.StartsWith('{') || !line.EndsWith('}')) continue;
 
-                if (detectedModel is null && line.Contains("Model Selection from", StringComparison.OrdinalIgnoreCase))
-                {
-                    var m = ModelSelectionPattern.Match(line);
-                    if (m.Success) detectedModel = CleanModelLabel(m.Groups[1].Value);
-                }
+                JsonDocument doc;
+                try { doc = JsonDocument.Parse(line); }
+                catch { continue; }
 
-                using var doc = JsonDocument.Parse(line);
-                var root = doc.RootElement;
-
-                if (detectedModel is null && root.TryGetProperty("model", out var mProp) && mProp.ValueKind == JsonValueKind.String)
+                using (doc)
                 {
-                    var ms = mProp.GetString();
-                    if (!string.IsNullOrEmpty(ms)) detectedModel = CleanModelLabel(ms);
-                }
+                    var root = doc.RootElement;
 
-                var type = FirstString(root, "type") ?? "";
-                var source = FirstString(root, "source") ?? "";
-                var createdStr = FirstString(root, "created_at", "timestamp");
-                DateTime? timeUtc = null;
-                if (!string.IsNullOrEmpty(createdStr) &&
-                    DateTimeOffset.TryParse(createdStr, CultureInfo.InvariantCulture,
-                        DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var dto))
-                {
-                    timeUtc = dto.UtcDateTime;
-                }
+                    var type = FirstString(root, "type") ?? "";
+                    var source = FirstString(root, "source") ?? "";
 
-                if (detectedCwd is null)
-                {
-                    if (root.TryGetProperty("tool_calls", out var tc) && tc.ValueKind == JsonValueKind.Array)
+                    if (detectedModel is null && (type == "USER_INPUT" || source == "USER_EXPLICIT"))
                     {
-                        foreach (var call in tc.EnumerateArray())
+                        var userText = FirstString(root, "content");
+                        if (!string.IsNullOrEmpty(userText) && userText.Contains("Model Selection", StringComparison.OrdinalIgnoreCase))
                         {
-                            if (call.TryGetProperty("args", out var args))
-                                detectedCwd = FirstString(args, "Cwd", "cwd", "workdir");
-                            if (detectedCwd is not null) break;
-                        }
-                    }
-                }
-
-                if (type == "USER_INPUT" || source == "USER_EXPLICIT")
-                {
-                    return new TranscriptInfo
-                    {
-                        Status = SessionStatus.Working,
-                        Message = "Thinking…",
-                        Cwd = detectedCwd,
-                        Model = detectedModel,
-                        TimestampUtc = timeUtc,
-                    };
-                }
-
-                if (type != "PLANNER_RESPONSE")
-                {
-                    // A tool execution step (RUN_COMMAND, REPLACE_FILE_CONTENT, VIEW_FILE, etc.)
-                    // means the agent is in the middle of executing actions in its turn.
-                    var toolName = type.ToLowerInvariant();
-                    return new TranscriptInfo
-                    {
-                        Status = SessionStatus.Working,
-                        Tool = toolName,
-                        Target = "Working…",
-                        Message = "Working…",
-                        Cwd = detectedCwd,
-                        Model = detectedModel,
-                        TimestampUtc = timeUtc,
-                    };
-                }
-
-                if (type == "PLANNER_RESPONSE")
-                {
-                    if (root.TryGetProperty("tool_calls", out var toolCalls) &&
-                        toolCalls.ValueKind == JsonValueKind.Array)
-                    {
-                        foreach (var call in toolCalls.EnumerateArray())
-                        {
-                            if (call.ValueKind != JsonValueKind.Object) continue;
-                            var toolName = FirstString(call, "name");
-                            if (string.IsNullOrEmpty(toolName)) continue;
-
-                            if (toolName.Equals("ask_question", StringComparison.OrdinalIgnoreCase))
-                            {
-                                string? qText = null;
-                                if (call.TryGetProperty("args", out var args) &&
-                                    args.TryGetProperty("questions", out var qs) &&
-                                    qs.ValueKind == JsonValueKind.Array)
-                                {
-                                    foreach (var q in qs.EnumerateArray())
-                                    {
-                                        qText = FirstString(q, "question", "title", "text");
-                                        if (!string.IsNullOrEmpty(qText)) break;
-                                    }
-                                }
-                                var msg = CollapseExcerpt(qText, 100) ?? "Asking you a question";
-                                return new TranscriptInfo
-                                {
-                                    Status = SessionStatus.NeedsYou,
-                                    Tool = "ask_question",
-                                    Target = msg,
-                                    Message = msg,
-                                    Cwd = detectedCwd,
-                                    Model = detectedModel,
-                                    TimestampUtc = timeUtc,
-                                };
-                            }
-
-                            string? target = null;
-                            if (call.TryGetProperty("args", out var toolArgs))
-                            {
-                                if (toolName.Equals("run_command", StringComparison.OrdinalIgnoreCase))
-                                {
-                                    var cmd = FirstString(toolArgs, "CommandLine", "command", "cmd");
-                                    if (!string.IsNullOrEmpty(cmd))
-                                        target = "Running " + ShortCommand(cmd);
-                                }
-                                else if (toolName.Contains("file", StringComparison.OrdinalIgnoreCase) ||
-                                         toolName.Contains("replace", StringComparison.OrdinalIgnoreCase) ||
-                                         toolName.Contains("write", StringComparison.OrdinalIgnoreCase))
-                                {
-                                    var path = FirstString(toolArgs, "TargetFile", "path", "AbsolutePath", "file_path");
-                                    if (!string.IsNullOrEmpty(path))
-                                        target = "Editing " + Path.GetFileName(path);
-                                }
-                            }
-
-                            target ??= "Running " + toolName;
-                            return new TranscriptInfo
-                            {
-                                Status = SessionStatus.Working,
-                                Tool = toolName,
-                                Target = target,
-                                Message = target,
-                                Cwd = detectedCwd,
-                                Model = detectedModel,
-                                TimestampUtc = timeUtc,
-                            };
+                            var m = ModelSelectionPattern.Match(userText);
+                            if (m.Success) detectedModel = CleanModelLabel(m.Groups[1].Value);
                         }
                     }
 
-                    var content = FirstString(root, "content");
-                    if (!string.IsNullOrEmpty(content))
+                    if (detectedRawModel is null
+                        && root.TryGetProperty("model", out var mProp)
+                        && mProp.ValueKind == JsonValueKind.String)
                     {
-                        // A closing message is a finished task, question mark or not; only an
-                        // ask_question step (handled above) is an active ask.
-                        var msg = CollapseExcerpt(content, 100) ?? "Task complete";
-                        return new TranscriptInfo
+                        var ms = mProp.GetString();
+                        if (!string.IsNullOrEmpty(ms)) detectedRawModel = CleanModelLabel(ms);
+                    }
+
+                    DateTime? timeUtc = TryParseIsoUtc(FirstString(root, "created_at", "timestamp"));
+                    latestTimestampUtc ??= timeUtc;
+
+                    if (detectedCwd is null)
+                    {
+                        ExtractCwdFromLine(root, ref detectedCwd, ref fallbackCwd);
+                    }
+
+                    if (status is null)
+                    {
+                        if (type == "USER_INPUT" || source == "USER_EXPLICIT")
                         {
-                            Status = SessionStatus.Finished,
-                            Message = msg,
-                            Cwd = detectedCwd,
-                            Model = detectedModel,
-                            TimestampUtc = timeUtc,
-                        };
+                            status = SessionStatus.Working;
+                            activeMessage = "Thinking…";
+                        }
+                        else if (type != "PLANNER_RESPONSE")
+                        {
+                            // Tool result or execution step (GENERIC, RUN_COMMAND, etc.) —
+                            // agent is mid-turn. Keep walking backwards to the preceding
+                            // PLANNER_RESPONSE to learn what tool/command/focus is running.
+                            status = SessionStatus.Working;
+                            needWorkingActivity = true;
+                        }
+                        else
+                        {
+                            if (TryDescribePlannerToolCalls(root, out var toolStatus, out var tool, out var target, out var msg))
+                            {
+                                status = toolStatus;
+                                activeTool = tool;
+                                activeTarget = target;
+                                activeMessage = msg;
+                            }
+                            else
+                            {
+                                var content = FirstString(root, "content");
+                                if (!string.IsNullOrEmpty(content))
+                                {
+                                    status = SessionStatus.Finished;
+                                    activeMessage = CollapseExcerpt(content, 100) ?? "Task complete";
+                                }
+                            }
+                        }
+                    }
+                    else if (needWorkingActivity && type == "PLANNER_RESPONSE")
+                    {
+                        if (TryDescribePlannerToolCalls(root, out _, out var tool, out var target, out var msg))
+                        {
+                            activeTool = tool;
+                            activeTarget = target;
+                            activeMessage = msg;
+                        }
+                        needWorkingActivity = false;
                     }
                 }
+
+                // Stop scanning early once we have status, concrete activity, model, and explicit cwd.
+                if (status is not null && !needWorkingActivity && detectedModel is not null && detectedCwd is not null)
+                    break;
             }
 
-            if (detectedModel is null)
+            // Always inspect head for start timestamp and human-readable Model Selection label
+            // (and fallback workspace clues if the tail was all tool results).
+            DateTime? startedUtc = null;
+            var head = ReadHeadText(transcriptPath);
+            if (!string.IsNullOrEmpty(head))
             {
-                var head = ReadHeadText(transcriptPath);
-                if (!string.IsNullOrEmpty(head) && head.Contains("Model Selection from", StringComparison.OrdinalIgnoreCase))
+                int nl = head.IndexOf('\n');
+                var firstLine = (nl >= 0 ? head[..nl] : head).Trim();
+                if (firstLine.StartsWith('{') && firstLine.EndsWith('}'))
                 {
-                    var m = ModelSelectionPattern.Match(head);
-                    if (m.Success) detectedModel = CleanModelLabel(m.Groups[1].Value);
+                    try
+                    {
+                        using var firstDoc = JsonDocument.Parse(firstLine);
+                        var firstRoot = firstDoc.RootElement;
+                        startedUtc = TryParseIsoUtc(FirstString(firstRoot, "created_at", "timestamp"));
+                        if (detectedModel is null)
+                        {
+                            var firstContent = FirstString(firstRoot, "content");
+                            if (!string.IsNullOrEmpty(firstContent)
+                                && firstContent.Contains("Model Selection", StringComparison.OrdinalIgnoreCase))
+                            {
+                                var m = ModelSelectionPattern.Match(firstContent);
+                                if (m.Success) detectedModel = CleanModelLabel(m.Groups[1].Value);
+                            }
+                        }
+                    }
+                    catch { }
                 }
             }
 
-            if (detectedModel is not null)
-                return new TranscriptInfo { Model = detectedModel };
+            if (startedUtc is null)
+            {
+                try { startedUtc = File.GetCreationTimeUtc(transcriptPath); } catch { }
+            }
+
+            long tokensSpent = CountTranscriptTokens(transcriptPath);
+            string? finalModel = detectedModel ?? detectedRawModel;
+            string? finalCwd = detectedCwd ?? fallbackCwd;
+
+            if (status is not null)
+            {
+                if (status == SessionStatus.Working && string.IsNullOrEmpty(activeMessage))
+                {
+                    activeTarget ??= "Working…";
+                    activeMessage = "Working…";
+                }
+                return new TranscriptInfo
+                {
+                    Status = status,
+                    Tool = activeTool,
+                    Target = activeTarget,
+                    Message = activeMessage,
+                    Cwd = finalCwd,
+                    Model = finalModel,
+                    TokensSpent = tokensSpent,
+                    StartedUtc = startedUtc,
+                    TimestampUtc = latestTimestampUtc,
+                };
+            }
+
+            if (finalModel is not null || tokensSpent > 0 || finalCwd is not null)
+            {
+                return new TranscriptInfo
+                {
+                    Model = finalModel,
+                    Cwd = finalCwd,
+                    TokensSpent = tokensSpent,
+                    StartedUtc = startedUtc,
+                };
+            }
         }
         catch (Exception ex)
         {
@@ -938,6 +1229,350 @@ public sealed class AntigravityClient : IDisposable
 
         return default;
     }
+
+    private static DateTime? TryParseIsoUtc(string? text)
+    {
+        if (string.IsNullOrEmpty(text)) return null;
+        return DateTimeOffset.TryParse(text, CultureInfo.InvariantCulture,
+            DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var dto)
+            ? dto.UtcDateTime
+            : null;
+    }
+
+    private static bool TryDescribePlannerToolCalls(
+        JsonElement root,
+        out SessionStatus status,
+        out string? tool,
+        out string? target,
+        out string? message)
+    {
+        status = SessionStatus.Working;
+        tool = null;
+        target = null;
+        message = null;
+
+        if (!root.TryGetProperty("tool_calls", out var toolCalls) || toolCalls.ValueKind != JsonValueKind.Array)
+            return false;
+
+        string? fallbackFocus = null;
+        string? fallbackTool = null;
+        string? fallbackTarget = null;
+
+        foreach (var call in toolCalls.EnumerateArray())
+        {
+            if (call.ValueKind != JsonValueKind.Object) continue;
+            var toolName = FirstString(call, "name");
+            if (string.IsNullOrEmpty(toolName)) continue;
+
+            if (toolName.Equals("ask_question", StringComparison.OrdinalIgnoreCase))
+            {
+                string? qText = null;
+                if (call.TryGetProperty("args", out var args) &&
+                    args.TryGetProperty("questions", out var qs) &&
+                    qs.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var q in qs.EnumerateArray())
+                    {
+                        qText = UnwrapJsonString(FirstString(q, "question", "title", "text"));
+                        if (!string.IsNullOrEmpty(qText)) break;
+                    }
+                }
+                var msg = CollapseExcerpt(qText, 100) ?? "Asking you a question";
+                status = SessionStatus.NeedsYou;
+                tool = "ask_question";
+                target = msg;
+                message = msg;
+                return true;
+            }
+
+            if (toolName.Equals("update_focus", StringComparison.OrdinalIgnoreCase))
+            {
+                if (call.TryGetProperty("args", out var fArgs))
+                {
+                    var focus = UnwrapJsonString(FirstString(fArgs, "focus"));
+                    if (!string.IsNullOrEmpty(focus))
+                        fallbackFocus = CollapseExcerpt(focus, 100);
+                }
+                continue;
+            }
+
+            if (toolName.Equals("update_steps", StringComparison.OrdinalIgnoreCase))
+            {
+                fallbackTool ??= toolName;
+                continue;
+            }
+
+            string? described = null;
+            if (call.TryGetProperty("args", out var toolArgs) && toolArgs.ValueKind == JsonValueKind.Object)
+            {
+                if (toolName.Equals("run_command", StringComparison.OrdinalIgnoreCase))
+                {
+                    var summary = UnwrapJsonString(FirstString(toolArgs, "toolSummary"));
+                    var cmd = UnwrapJsonString(FirstString(toolArgs, "CommandLine", "command", "cmd"));
+                    if (!string.IsNullOrEmpty(cmd))
+                        described = "Running " + ShortCommand(cmd);
+                    else if (!string.IsNullOrEmpty(summary))
+                        described = CollapseExcerpt(summary, 80);
+                }
+                else if (toolName.Equals("read_file", StringComparison.OrdinalIgnoreCase)
+                         || toolName.Equals("view_file", StringComparison.OrdinalIgnoreCase)
+                         || toolName.Equals("view_file_outline", StringComparison.OrdinalIgnoreCase)
+                         || toolName.Equals("view_code_item", StringComparison.OrdinalIgnoreCase))
+                {
+                    var path = UnwrapJsonString(FirstString(toolArgs, "Path", "AbsolutePath", "TargetFile", "file_path", "path"));
+                    if (!string.IsNullOrEmpty(path))
+                        described = "Reading " + SafeFileName(path);
+                }
+                else if (toolName.Contains("edit", StringComparison.OrdinalIgnoreCase)
+                         || toolName.Contains("replace", StringComparison.OrdinalIgnoreCase)
+                         || toolName.Contains("write", StringComparison.OrdinalIgnoreCase)
+                         || toolName.Contains("file", StringComparison.OrdinalIgnoreCase))
+                {
+                    var path = UnwrapJsonString(FirstString(toolArgs, "Path", "TargetFile", "AbsolutePath", "file_path", "path"));
+                    if (!string.IsNullOrEmpty(path))
+                        described = "Editing " + SafeFileName(path);
+                }
+                else if (toolName.Contains("search", StringComparison.OrdinalIgnoreCase)
+                         || toolName.Contains("find", StringComparison.OrdinalIgnoreCase))
+                {
+                    var query = UnwrapJsonString(FirstString(toolArgs, "Query", "query", "Pattern", "pattern"));
+                    if (!string.IsNullOrEmpty(query))
+                        described = "Searching " + CollapseExcerpt(query, 40);
+                }
+            }
+
+            described ??= "Running " + toolName;
+            status = SessionStatus.Working;
+            tool = toolName;
+            target = described;
+            message = described;
+            return true;
+        }
+
+        if (!string.IsNullOrEmpty(fallbackFocus))
+        {
+            status = SessionStatus.Working;
+            tool = "update_focus";
+            target = fallbackFocus;
+            message = fallbackFocus;
+            return true;
+        }
+
+        if (fallbackTool is not null)
+        {
+            status = SessionStatus.Working;
+            tool = fallbackTool;
+            target = fallbackTarget ?? "Working…";
+            message = target;
+            return true;
+        }
+
+        return false;
+    }
+
+    private static void ExtractCwdFromLine(JsonElement root, ref string? explicitCwd, ref string? inferredCwd)
+    {
+        if (!root.TryGetProperty("tool_calls", out var tc) || tc.ValueKind != JsonValueKind.Array)
+            return;
+
+        foreach (var call in tc.EnumerateArray())
+        {
+            if (call.ValueKind != JsonValueKind.Object) continue;
+            if (!call.TryGetProperty("args", out var args) || args.ValueKind != JsonValueKind.Object) continue;
+
+            var direct = UnwrapJsonString(FirstString(args, "Cwd", "cwd", "workdir", "WorkingDirectory"));
+            if (!string.IsNullOrEmpty(direct) && !IsInternalPath(direct))
+            {
+                explicitCwd = NormalizePathUri(direct);
+                return;
+            }
+
+            if (inferredCwd is null)
+            {
+                var path = UnwrapJsonString(FirstString(
+                    args, "Path", "TargetFile", "AbsolutePath", "file_path", "path", "SearchPath", "DirectoryPath", "ScriptPath"));
+                if (!string.IsNullOrEmpty(path) && !IsInternalPath(path))
+                {
+                    inferredCwd = InferProjectRootFromPath(path);
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Unwraps JSON-encoded string values emitted inside Antigravity transcript tool_calls args
+    /// (e.g. "\"C:\\\\work\\\\app\\\\file.cs\"" → "C:\work\app\file.cs").
+    /// </summary>
+    internal static string? UnwrapJsonString(string? raw)
+    {
+        if (string.IsNullOrEmpty(raw)) return raw;
+        if (raw.Length >= 2 && raw[0] == '"' && raw[^1] == '"')
+        {
+            try
+            {
+                var unwrapped = JsonSerializer.Deserialize<string>(raw);
+                if (unwrapped is not null) return unwrapped;
+            }
+            catch { }
+        }
+        return raw;
+    }
+
+    private static string SafeFileName(string path)
+    {
+        try
+        {
+            var name = Path.GetFileName(path.TrimEnd('\\', '/'));
+            return !string.IsNullOrEmpty(name) ? name : path;
+        }
+        catch { return path; }
+    }
+
+    private static bool IsInternalPath(string path)
+        => path.Contains(@"\.gemini\", StringComparison.OrdinalIgnoreCase)
+           || path.Contains("/.gemini/", StringComparison.OrdinalIgnoreCase)
+           || path.Contains(@"\AgentNotch\logs\", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Walks upward from a touched source file to the enclosing repo/project root
+    /// (.git, *.sln, package.json, Cargo.toml, pyproject.toml, go.mod).
+    /// </summary>
+    internal static string? InferProjectRootFromPath(string path)
+    {
+        try
+        {
+            if (string.IsNullOrWhiteSpace(path)) return null;
+            var cleaned = NormalizePathUri(path).Trim();
+            if (!Path.IsPathRooted(cleaned)) return null;
+
+            string? dir = Directory.Exists(cleaned) ? cleaned : Path.GetDirectoryName(cleaned);
+            string? fallback = dir;
+            for (int depth = 0; depth < 12 && !string.IsNullOrEmpty(dir); depth++)
+            {
+                if (Directory.Exists(dir))
+                {
+                    if (Directory.Exists(Path.Combine(dir, ".git"))
+                        || File.Exists(Path.Combine(dir, ".git"))
+                        || File.Exists(Path.Combine(dir, "package.json"))
+                        || File.Exists(Path.Combine(dir, "Cargo.toml"))
+                        || File.Exists(Path.Combine(dir, "pyproject.toml"))
+                        || File.Exists(Path.Combine(dir, "go.mod"))
+                        || Directory.EnumerateFiles(dir, "*.sln", SearchOption.TopDirectoryOnly).Any())
+                    {
+                        return dir;
+                    }
+                }
+                dir = Path.GetDirectoryName(dir);
+            }
+            return fallback;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Streams a transcript.jsonl file and sums cumulative token spend
+    /// (input_tokens + cache_creation_input_tokens + output_tokens) across all turns,
+    /// matching Claude's TranscriptTail accounting.
+    /// </summary>
+    internal static long CountTranscriptTokens(string transcriptPath)
+    {
+        long total = 0;
+        try
+        {
+            using var fs = new FileStream(
+                transcriptPath, FileMode.Open, FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete);
+            var buf = ArrayPool<byte>.Shared.Rent(TokenScanWindowBytes);
+            try
+            {
+                var lineBuf = new List<byte>(4096);
+                int read;
+                while ((read = fs.Read(buf, 0, TokenScanWindowBytes)) > 0)
+                {
+                    int start = 0;
+                    for (int i = 0; i < read; i++)
+                    {
+                        if (buf[i] == (byte)'\n')
+                        {
+                            if (lineBuf.Count == 0)
+                            {
+                                total += ParseLineTokens(buf.AsSpan(start, i - start));
+                            }
+                            else
+                            {
+                                for (int j = start; j < i; j++) lineBuf.Add(buf[j]);
+                                total += ParseLineTokens(CollectionsMarshal.AsSpan(lineBuf));
+                                lineBuf.Clear();
+                            }
+                            start = i + 1;
+                        }
+                    }
+                    if (start < read)
+                    {
+                        if (lineBuf.Count + (read - start) <= 4 * 1024 * 1024)
+                        {
+                            for (int j = start; j < read; j++) lineBuf.Add(buf[j]);
+                        }
+                        else
+                        {
+                            lineBuf.Clear();
+                        }
+                    }
+                }
+                if (lineBuf.Count > 0)
+                    total += ParseLineTokens(CollectionsMarshal.AsSpan(lineBuf));
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buf);
+            }
+        }
+        catch
+        {
+            // tolerate locked or disappearing transcript
+        }
+        return total;
+    }
+
+    private static long ParseLineTokens(ReadOnlySpan<byte> line)
+    {
+        if (line.Length < 20) return 0;
+        if (line.IndexOf(OutputTokensKey) < 0 && line.IndexOf(InputTokensKey) < 0) return 0;
+
+        try
+        {
+            var reader = new Utf8JsonReader(line);
+            using var doc = JsonDocument.ParseValue(ref reader);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object) return 0;
+
+            long input = GetLong(root, "input_tokens");
+            long cacheCreation = GetLong(root, "cache_creation_input_tokens");
+            long output = GetLong(root, "output_tokens");
+            long turn = input + cacheCreation + output;
+            if (turn > 0) return turn;
+
+            if (root.TryGetProperty("usage", out var usage) && usage.ValueKind == JsonValueKind.Object)
+            {
+                return GetLong(usage, "input_tokens")
+                     + GetLong(usage, "cache_creation_input_tokens")
+                     + GetLong(usage, "output_tokens");
+            }
+        }
+        catch { }
+        return 0;
+    }
+
+    private static long GetLong(JsonElement obj, string key)
+        => obj.TryGetProperty(key, out var prop)
+           && prop.ValueKind == JsonValueKind.Number
+           && prop.TryGetInt64(out var val)
+           && val > 0
+            ? val
+            : 0;
 
     public List<AgentSession> CollectFromBrainDir(DateTime nowUtc)
         => CollectFromBrainDir(nowUtc, _modelLabels, GetUsageForModel);
@@ -973,9 +1608,7 @@ public sealed class AntigravityClient : IDisposable
                 if (status != SessionStatus.Working && nowUtc - updatedAtUtc > TaskKeep) continue;
 
                 var cwd = info.Cwd ?? "";
-                string model = !string.IsNullOrEmpty(info.Model)
-                    ? info.Model
-                    : (modelLabels is not null && modelLabels.TryGetValue("default", out var dm) ? dm : "Gemini");
+                string model = ResolveModelLabel(info.Model, modelLabels) ?? "Gemini";
 
                 tasks.Add(new AgentSession
                 {
@@ -988,13 +1621,13 @@ public sealed class AntigravityClient : IDisposable
                     Cwd = cwd,
                     ProjectName = ProjectNameOf(cwd),
                     Entrypoint = "",
-                    StartedUtc = updatedAtUtc,
+                    StartedUtc = info.StartedUtc ?? updatedAtUtc,
                     Pid = 0,
                     Status = status,
                     CurrentTool = status == SessionStatus.Working || status == SessionStatus.NeedsYou ? info.Tool : null,
                     CurrentTarget = status == SessionStatus.Working || status == SessionStatus.NeedsYou ? info.Target : null,
                     LastMessage = info.Message ?? (status == SessionStatus.Working ? "Working…" : "Task complete"),
-                    TokensSpent = 0,
+                    TokensSpent = info.TokensSpent,
                     LastActivityUtc = updatedAtUtc,
                 });
             }
@@ -1005,6 +1638,19 @@ public sealed class AntigravityClient : IDisposable
         }
 
         return tasks.OrderByDescending(t => t.LastActivityUtc).Take(MaxTasks).ToList();
+    }
+
+    private static string? ResolveModelLabel(string? rawModel, IReadOnlyDictionary<string, string>? modelLabels)
+    {
+        if (!string.IsNullOrEmpty(rawModel))
+        {
+            if (modelLabels is not null && modelLabels.TryGetValue(rawModel, out var resolved))
+                return resolved;
+            return CleanModelLabel(rawModel);
+        }
+        if (modelLabels is not null && modelLabels.TryGetValue("default", out var defModel))
+            return defModel;
+        return null;
     }
 
     private static string? ExtractConversationId(JsonElement t)
@@ -1052,19 +1698,26 @@ public sealed class AntigravityClient : IDisposable
         {
             if (FirstContainer(response, 0) is not { } container) return tasks;
 
-            foreach (var t in EnumerateItems(container))
+            foreach (var (mapKey, t) in EnumerateItems(container))
             {
                 var rawStatus = (FirstString(t, StatusKeys) ?? "").ToLowerInvariant();
                 var rpcUpdatedAtUtc = CoerceTimestamp(FirstTruthy(t, TimeKeys), nowUtc);
                 bool rpcWorking = WorkingStatus.IsMatch(rawStatus);
 
+                // The object-map key in trajectorySummaries is the conversation/brain folder id,
+                // while trajectoryId inside the value can be a separate GUID. Try both, only
+                // matching a disk transcript whose mtime is consistent with this trajectory's time.
+                var convId = ExtractConversationId(t) ?? mapKey;
+                string? transcriptConvId = !string.IsNullOrEmpty(mapKey) && TranscriptMatchesTime(mapKey, rpcUpdatedAtUtc, nowUtc)
+                    ? mapKey
+                    : (!string.IsNullOrEmpty(convId) && TranscriptMatchesTime(convId, rpcUpdatedAtUtc, nowUtc) ? convId : null);
+
                 // Skip disk inspection for historical finished trajectories that haven't been
                 // touched in > TaskKeep — avoids reading 80+ old transcripts on startup.
-                var convId = ExtractConversationId(t);
                 if (!rpcWorking && nowUtc - rpcUpdatedAtUtc > TaskKeep)
                 {
-                    if (string.IsNullOrEmpty(convId)) continue;
-                    var tp = Path.Combine(BrainDir, convId, ".system_generated", "logs", "transcript.jsonl");
+                    if (string.IsNullOrEmpty(transcriptConvId)) continue;
+                    var tp = Path.Combine(BrainDir, transcriptConvId, ".system_generated", "logs", "transcript.jsonl");
                     try
                     {
                         var fi = new FileInfo(tp);
@@ -1074,7 +1727,7 @@ public sealed class AntigravityClient : IDisposable
                 }
 
                 var summary = CollapseExcerpt(FirstString(t, SummaryKeys), 100);
-                var transcript = InspectTranscript(convId);
+                var transcript = transcriptConvId is not null ? InspectTranscript(transcriptConvId) : default;
 
                 SessionStatus? mapped = null;
                 if (transcript.Status is { } tsStatus)
@@ -1103,22 +1756,10 @@ public sealed class AntigravityClient : IDisposable
                 var tool = (status == SessionStatus.Working || status == SessionStatus.NeedsYou) ? transcript.Tool : null;
                 var target = (status == SessionStatus.Working || status == SessionStatus.NeedsYou) ? transcript.Target : null;
 
-                string? model = transcript.Model;
-                if (string.IsNullOrEmpty(model))
-                {
-                    if (FirstString(t, "model", "modelId") is { } rawModel)
-                    {
-                        if (modelLabels is not null && modelLabels.TryGetValue(rawModel, out var resolved))
-                            model = resolved;
-                        else
-                            model = CleanModelLabel(rawModel);
-                    }
-                    else if (modelLabels is not null && modelLabels.TryGetValue("default", out var defModel))
-                    {
-                        model = defModel;
-                    }
-                }
-                model ??= "Gemini";
+                string? rawModel = !string.IsNullOrEmpty(transcript.Model)
+                    ? transcript.Model
+                    : FirstString(t, "model", "modelId");
+                string model = ResolveModelLabel(rawModel, modelLabels) ?? "Gemini";
 
                 tasks.Add(new AgentSession
                 {
@@ -1131,13 +1772,13 @@ public sealed class AntigravityClient : IDisposable
                     Cwd = cwd ?? "",
                     ProjectName = ProjectNameOf(cwd),
                     Entrypoint = "",
-                    StartedUtc = CoerceTimestamp(FirstTruthy(t, CreatedKeys), updatedAtUtc),
+                    StartedUtc = CoerceTimestamp(FirstTruthy(t, CreatedKeys), transcript.StartedUtc ?? updatedAtUtc),
                     Pid = 0,
                     Status = status,
                     CurrentTool = tool,
                     CurrentTarget = target,
                     LastMessage = message,
-                    TokensSpent = 0,
+                    TokensSpent = transcript.TokensSpent,
                     LastActivityUtc = updatedAtUtc,
                 });
             }
@@ -1147,6 +1788,23 @@ public sealed class AntigravityClient : IDisposable
             AppLog.Write("antigravity: map failed: " + ex.Message);
         }
         return tasks.Count <= MaxTasks ? tasks : tasks.GetRange(0, MaxTasks);
+    }
+
+    private static bool TranscriptMatchesTime(string conversationId, DateTime rpcUpdatedAtUtc, DateTime nowUtc)
+    {
+        try
+        {
+            var fi = new FileInfo(Path.Combine(BrainDir, conversationId, ".system_generated", "logs", "transcript.jsonl"));
+            if (!fi.Exists) return false;
+            // Ignore unrelated transcripts from a different date/clock (e.g. unit tests with fixed timestamps).
+            if (fi.LastWriteTimeUtc > nowUtc.AddMinutes(5)) return false;
+            return Math.Abs((fi.LastWriteTimeUtc - rpcUpdatedAtUtc).TotalMinutes) <= 30
+                   || nowUtc - fi.LastWriteTimeUtc <= TaskKeep;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     /// <summary>
@@ -1172,20 +1830,20 @@ public sealed class AntigravityClient : IDisposable
         return null;
     }
 
-    /// <summary>Object trajectories in a container — array elements or object-map values.</summary>
-    private static IEnumerable<JsonElement> EnumerateItems(JsonElement container)
+    /// <summary>Object trajectories in a container — array elements or object-map entries (preserving the map key).</summary>
+    private static IEnumerable<(string? MapKey, JsonElement Item)> EnumerateItems(JsonElement container)
     {
         if (container.ValueKind == JsonValueKind.Array)
         {
             foreach (var element in container.EnumerateArray())
                 if (element.ValueKind == JsonValueKind.Object)
-                    yield return element;
+                    yield return (null, element);
         }
         else if (container.ValueKind == JsonValueKind.Object)
         {
             foreach (var property in container.EnumerateObject())
                 if (property.Value.ValueKind == JsonValueKind.Object)
-                    yield return property.Value;
+                    yield return (property.Name, property.Value);
         }
     }
 

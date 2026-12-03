@@ -1,6 +1,8 @@
 using System.ComponentModel;
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Interop;
+using System.Windows.Threading;
 using AgentNotch.App.Diagnostics;
 using AgentNotch.App.Interop;
 using AgentNotch.App.ViewModels;
@@ -12,6 +14,10 @@ namespace AgentNotch.App.UI;
 /// WS_EX_NOACTIVATE it never receives keyboard input, so Ctrl+Y / Ctrl+N /
 /// Ctrl+1..9 are registered globally — but ONLY while a prompt is pending, and
 /// unregistered the instant the queue empties.
+///
+/// Ctrl+Y is routed through <see cref="AllowHotkeyController"/>, which latches on
+/// the first physical keydown, ignores repeats until Y is physically released, and
+/// pins ONLY the card actually displayed and settled on screen at keydown.
 /// </summary>
 public sealed class HotkeyManager : IDisposable
 {
@@ -26,20 +32,35 @@ public sealed class HotkeyManager : IDisposable
 
     private readonly Window _host;
     private readonly MainViewModel _vm;
+    private readonly AllowHotkeyController _allowController;
+    private readonly DispatcherTimer _keyReleasePollTimer;
     private HwndSource? _source;
     private IntPtr _hwnd;
-    private PromptViewModel? _registeredFor;
+    private bool _allowRegistered;
+    private bool _denyRegistered;
+    private int _digitCountRegistered;
+    private bool _rawKeyboardRegistered;
     private bool _disposed;
 
     public HotkeyManager(Window host, MainViewModel vm)
     {
         _host = host;
         _vm = vm;
+        _allowController = new AllowHotkeyController(vm);
+        _keyReleasePollTimer = new DispatcherTimer(DispatcherPriority.Input)
+        {
+            Interval = TimeSpan.FromMilliseconds(25),
+        };
+        _keyReleasePollTimer.Tick += OnKeyReleasePollTick;
+
         _vm.PropertyChanged += OnVmPropertyChanged;
+        _vm.PresentationChanged += OnPresentationChanged;
 
         if (new WindowInteropHelper(host).Handle != IntPtr.Zero) Attach();
         else host.SourceInitialized += OnHostSourceInitialized;
     }
+
+    internal AllowHotkeyController AllowController => _allowController;
 
     private void OnHostSourceInitialized(object? sender, EventArgs e) => Attach();
 
@@ -60,48 +81,174 @@ public sealed class HotkeyManager : IDisposable
 
     private void OnVmPropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
-        if (e.PropertyName is null || e.PropertyName == nameof(MainViewModel.ActivePrompt))
+        if (e.PropertyName is null
+            or nameof(MainViewModel.ActivePrompt)
+            or nameof(MainViewModel.IsExpanded))
+        {
             Update();
+        }
     }
 
-    /// <summary>(Re)register for the current active prompt; unregister everything when idle.</summary>
+    private void OnPresentationChanged(PromptPresentationSnapshot snapshot) => Update();
+
+    /// <summary>
+    /// Incrementally reconciles registered hotkeys. Crucially, Permission A → Permission B
+    /// keeps Ctrl+Y registered continuously instead of unregistering/re-registering it,
+    /// which would reset Windows' MOD_NOREPEAT latch while the user still holds Ctrl+Y.
+    /// </summary>
     private void Update()
     {
         if (_disposed || _hwnd == IntPtr.Zero) return;
 
-        var prompt = _vm.ActivePrompt;
-        if (ReferenceEquals(prompt, _registeredFor)) return;
+        var active = _vm.ActivePrompt;
+        var presented = _vm.PresentedPrompt;
 
-        UnregisterAll();
-        _registeredFor = prompt;
-        if (prompt is null) return;
+        bool wantAllow = false;
+        bool wantDeny = false;
+        int wantDigits = 0;
+
+        if (presented.IsPanelVisible && !presented.IsTransitioning && presented.DisplayedPrompt is { } displayed)
+        {
+            if (displayed.Kind == PromptKind.Permission)
+            {
+                wantAllow = true;
+                wantDeny = true;
+            }
+            else
+            {
+                wantDeny = true;
+                wantDigits = Math.Min(9, displayed.Options.Count);
+            }
+        }
+        else if (active is not null)
+        {
+            if (active.Kind == PromptKind.Permission)
+            {
+                // Keep Ctrl+Y registered while opening or swapping between permission cards so
+                // RegisterHotKey does not churn and reset MOD_NOREPEAT; AllowHotkeyController
+                // still blocks approval until a permission card is visibly settled.
+                wantAllow = _vm.IsExpanded || presented.IsPanelVisible || presented.IsTransitioning;
+                wantDeny = true;
+            }
+            else
+            {
+                wantDeny = true;
+                wantDigits = Math.Min(9, active.Options.Count);
+            }
+        }
 
         uint mods = NativeMethods.MOD_CONTROL | NativeMethods.MOD_NOREPEAT;
-        if (prompt.Kind == PromptKind.Permission)
+
+        if (wantAllow && !_allowRegistered)
+            _allowRegistered = Register(IdAllow, mods, VkY);
+        else if (!wantAllow && _allowRegistered)
         {
-            Register(IdAllow, mods, VkY);
-            Register(IdDenyOrPass, mods, VkN);
+            Unregister(IdAllow);
+            _allowRegistered = false;
         }
-        else
+
+        if (wantDeny && !_denyRegistered)
+            _denyRegistered = Register(IdDenyOrPass, mods, VkN);
+        else if (!wantDeny && _denyRegistered)
         {
-            Register(IdDenyOrPass, mods, VkN); // pass back to terminal
-            int count = Math.Min(9, prompt.Options.Count);
-            for (int i = 0; i < count; i++)
+            Unregister(IdDenyOrPass);
+            _denyRegistered = false;
+        }
+
+        if (wantDigits != _digitCountRegistered)
+        {
+            for (int i = wantDigits; i < _digitCountRegistered; i++)
+                Unregister(IdDigit1 + i);
+            for (int i = _digitCountRegistered; i < wantDigits; i++)
                 Register(IdDigit1 + i, mods, Vk1 + (uint)i);
+            _digitCountRegistered = wantDigits;
+        }
+
+        SyncRawKeyboardRegistration();
+    }
+
+    private void SyncRawKeyboardRegistration()
+    {
+        if (_disposed || _hwnd == IntPtr.Zero) return;
+        bool wantRaw = _allowRegistered || _allowController.IsKeyLatched;
+        if (wantRaw == _rawKeyboardRegistered) return;
+
+        try
+        {
+            var devices = new[]
+            {
+                new NativeMethods.RAWINPUTDEVICE
+                {
+                    UsagePage = NativeMethods.HID_USAGE_PAGE_GENERIC,
+                    Usage = NativeMethods.HID_USAGE_GENERIC_KEYBOARD,
+                    Flags = wantRaw ? NativeMethods.RIDEV_INPUTSINK : NativeMethods.RIDEV_REMOVE,
+                    Target = wantRaw ? _hwnd : IntPtr.Zero,
+                },
+            };
+            if (NativeMethods.RegisterRawInputDevices(devices, 1, (uint)Marshal.SizeOf<NativeMethods.RAWINPUTDEVICE>()))
+                _rawKeyboardRegistered = wantRaw;
+        }
+        catch (Exception ex)
+        {
+            AppLog.Write("hotkey raw input: " + ex.Message);
         }
     }
 
-    private void Register(int id, uint mods, uint vk)
+    private void StartKeyReleaseTracking()
+    {
+        SyncRawKeyboardRegistration();
+        if (_allowController.IsKeyLatched && !_keyReleasePollTimer.IsEnabled)
+            _keyReleasePollTimer.Start();
+    }
+
+    private void OnKeyReleasePollTick(object? sender, EventArgs e)
+    {
+        if (_disposed || !_allowController.IsKeyLatched)
+        {
+            _keyReleasePollTimer.Stop();
+            return;
+        }
+
+        try
+        {
+            bool yDown = (NativeMethods.GetAsyncKeyState((int)VkY) & 0x8000) != 0;
+            if (!yDown)
+                OnAllowKeyReleased();
+        }
+        catch
+        {
+            // Keep raw-input path active.
+        }
+    }
+
+    private void OnAllowKeyReleased()
+    {
+        _allowController.OnAllowKeyUp();
+        _keyReleasePollTimer.Stop();
+        SyncRawKeyboardRegistration();
+    }
+
+    private bool Register(int id, uint mods, uint vk)
     {
         try
         {
-            if (!NativeMethods.RegisterHotKey(_hwnd, id, mods, vk))
-                AppLog.Write($"hotkey register failed: id=0x{id:X} vk=0x{vk:X}");
+            if (NativeMethods.RegisterHotKey(_hwnd, id, mods, vk))
+                return true;
+            AppLog.Write($"hotkey register failed: id=0x{id:X} vk=0x{vk:X}");
+            return false;
         }
         catch (Exception ex)
         {
             AppLog.Write("hotkey register: " + ex.Message);
+            return false;
         }
+    }
+
+    private void Unregister(int id)
+    {
+        if (_hwnd == IntPtr.Zero) return;
+        try { NativeMethods.UnregisterHotKey(_hwnd, id); }
+        catch (Exception ex) { AppLog.Write("hotkey unregister: " + ex.Message); }
     }
 
     private void UnregisterAll()
@@ -118,33 +265,72 @@ public sealed class HotkeyManager : IDisposable
         {
             AppLog.Write("hotkey unregister: " + ex.Message);
         }
+        _allowRegistered = false;
+        _denyRegistered = false;
+        _digitCountRegistered = 0;
     }
 
     private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
     {
-        if (msg == NativeMethods.WM_HOTKEY && !_disposed)
+        if (_disposed) return IntPtr.Zero;
+
+        if (msg == NativeMethods.WM_INPUT)
+        {
+            try
+            {
+                if (_allowController.IsKeyLatched)
+                {
+                    uint size = (uint)Marshal.SizeOf<NativeMethods.RAWINPUTKEYBOARD>();
+                    uint headerSize = (uint)Marshal.SizeOf<NativeMethods.RAWINPUTHEADER>();
+                    uint result = NativeMethods.GetRawInputData(
+                        lParam,
+                        NativeMethods.RID_INPUT,
+                        out NativeMethods.RAWINPUTKEYBOARD raw,
+                        ref size,
+                        headerSize);
+                    if (result != uint.MaxValue
+                        && raw.Header.Type == NativeMethods.RIM_TYPEKEYBOARD
+                        && raw.Keyboard.VKey == VkY
+                        && (raw.Keyboard.Flags & NativeMethods.RI_KEY_BREAK) != 0)
+                    {
+                        OnAllowKeyReleased();
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                AppLog.Write("hotkey raw input dispatch: " + ex.Message);
+            }
+            return IntPtr.Zero;
+        }
+
+        if (msg == NativeMethods.WM_HOTKEY)
         {
             try
             {
                 int id = wParam.ToInt32();
-                var prompt = _vm.ActivePrompt;
-                if (prompt is not null)
+                if (id == IdAllow)
                 {
-                    if (id == IdAllow && prompt.Kind == PromptKind.Permission)
+                    handled = true;
+                    _ = _allowController.OnAllowKeyDown(isRepeat: false);
+                    StartKeyReleaseTracking();
+                }
+                else
+                {
+                    var prompt = _vm.ActivePrompt;
+                    if (prompt is not null)
                     {
-                        handled = true;
-                        _vm.AllowActive();
-                    }
-                    else if (id == IdDenyOrPass)
-                    {
-                        handled = true;
-                        if (prompt.Kind == PromptKind.Permission) _vm.DenyActive();
-                        else _vm.PassActive();
-                    }
-                    else if (id >= IdDigit1 && id < IdDigit1 + 9)
-                    {
-                        handled = true;
-                        _vm.ChooseOption(id - IdDigit1);
+                        if (id == IdDenyOrPass)
+                        {
+                            handled = true;
+                            if (prompt.Kind == PromptKind.Permission) _vm.DenyActive();
+                            else _vm.PassActive();
+                        }
+                        else if (id >= IdDigit1 && id < IdDigit1 + 9)
+                        {
+                            handled = true;
+                            _vm.ChooseOption(id - IdDigit1);
+                        }
                     }
                 }
             }
@@ -160,10 +346,30 @@ public sealed class HotkeyManager : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        try { _keyReleasePollTimer.Stop(); } catch { }
         try { _vm.PropertyChanged -= OnVmPropertyChanged; } catch { }
+        try { _vm.PresentationChanged -= OnPresentationChanged; } catch { }
         try { _host.SourceInitialized -= OnHostSourceInitialized; } catch { }
+        try
+        {
+            if (_rawKeyboardRegistered)
+            {
+                var remove = new[]
+                {
+                    new NativeMethods.RAWINPUTDEVICE
+                    {
+                        UsagePage = NativeMethods.HID_USAGE_PAGE_GENERIC,
+                        Usage = NativeMethods.HID_USAGE_GENERIC_KEYBOARD,
+                        Flags = NativeMethods.RIDEV_REMOVE,
+                        Target = IntPtr.Zero,
+                    },
+                };
+                NativeMethods.RegisterRawInputDevices(remove, 1, (uint)Marshal.SizeOf<NativeMethods.RAWINPUTDEVICE>());
+                _rawKeyboardRegistered = false;
+            }
+        }
+        catch { }
         try { UnregisterAll(); } catch { }
         try { _source?.RemoveHook(WndProc); } catch { }
-        _registeredFor = null;
     }
 }

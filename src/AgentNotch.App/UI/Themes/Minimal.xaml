@@ -1,13 +1,4 @@
-<!--
-    Minimal — the quiet rounded skin. It inherits Island's complete token set and
-    changes only the visual emphasis: a softer, layered charcoal surface and no
-    lead-agent icon in the collapsed pill.
-
-    The surface is no longer a flat fill. A faint blue-tinted gradient (lighter at
-    the top edge, near-black at the bottom) gives the notch depth without adding
-    chrome, and a slightly brighter hairline reads as a rim light catching the
-    top curve — the two changes that make a plain panel look intentional.
--->
+<!-- Minimal inherits Island's layout and gives Buddy a quieter, cooler surface. -->
 <ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
                     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
     <ResourceDictionary.MergedDictionaries>
@@ -16,22 +7,34 @@
 
     <!-- Layered surface: cool charcoal at the crown settling to near-black. -->
     <LinearGradientBrush x:Key="PanelBgBrush" StartPoint="0,0" EndPoint="0,1">
-        <GradientStop Color="#FF171A23" Offset="0" />
-        <GradientStop Color="#FF101219" Offset="0.55" />
-        <GradientStop Color="#FF0A0B10" Offset="1" />
+        <GradientStop Color="#FF151A26" Offset="0" />
+        <GradientStop Color="#FF10141E" Offset="0.58" />
+        <GradientStop Color="#FF0B0E16" Offset="1" />
     </LinearGradientBrush>
     <!-- The caster is a single solid: a gradient here would defeat the shadow. -->
     <SolidColorBrush x:Key="PanelShadowCasterBrush" Color="#FF0A0B10"/>
-    <SolidColorBrush x:Key="PanelBorderBrush" Color="#2BFFFFFF"/>
-    <SolidColorBrush x:Key="CardBgBrush" Color="#FF1A1E28"/>
-    <SolidColorBrush x:Key="CardHoverBrush" Color="#FF252A36"/>
+    <SolidColorBrush x:Key="PanelBorderBrush" Color="#33B5C8F4"/>
+    <SolidColorBrush x:Key="CardBgBrush" Color="#FF171D2A"/>
+    <SolidColorBrush x:Key="CardBorderBrush" Color="#22B8C9F3"/>
+    <SolidColorBrush x:Key="CardHoverBrush" Color="#FF222A3A"/>
+    <SolidColorBrush x:Key="SessionRowBgBrush" Color="#0D9AAED8"/>
+    <SolidColorBrush x:Key="RowSeparatorBrush" Color="#1A9AAED8"/>
+    <Thickness x:Key="SessionRowBorderThickness">1</Thickness>
+    <Thickness x:Key="SessionRowMargin">0,0,0,4</Thickness>
+    <CornerRadius x:Key="ButtonCornerRadius">10</CornerRadius>
+    <FontFamily x:Key="UiFontFamily">Segoe UI Variable Text, Segoe UI</FontFamily>
+    <SolidColorBrush x:Key="TextPrimaryBrush" Color="#FFF1F5FF"/>
+    <SolidColorBrush x:Key="TextSecondaryBrush" Color="#FFABB7D0"/>
+    <SolidColorBrush x:Key="TextTertiaryBrush" Color="#FF8795B0"/>
+    <SolidColorBrush x:Key="StatusWorkingBrush" Color="#FF79AAFF"/>
+    <SolidColorBrush x:Key="StatusNeedsYouBrush" Color="#FFFFC583"/>
+    <SolidColorBrush x:Key="StatusFinishedBrush" Color="#FF80E5B9"/>
+    <SolidColorBrush x:Key="StatusPromptBrush" Color="#FFCFACFF"/>
     <SolidColorBrush x:Key="OptionBgBrush" Color="#FF1D222C"/>
     <SolidColorBrush x:Key="OptionHoverBrush" Color="#FF2C323F"/>
     <SolidColorBrush x:Key="OptionPressedBrush" Color="#FF373E4E"/>
     <SolidColorBrush x:Key="SegmentCheckedBgBrush" Color="#FF373E4E"/>
-    <!-- A wider, softer drop than Island's tight shadow: the layered panel should
-         feel like it floats, not sit on a hard ledge. -->
-    <DropShadowEffect x:Key="PanelShadowEffect" Color="#FF04050A" Opacity="0.42" BlurRadius="30" ShadowDepth="10" Direction="270"/>
+    <DropShadowEffect x:Key="PanelShadowEffect" Color="#FF04050A" Opacity="0.38" BlurRadius="22" ShadowDepth="6" Direction="270"/>
     <!-- The compact star field reaches the outer notch edge, with no inner gutter. -->
     <Thickness x:Key="PanelPaddingThickness">0</Thickness>
 

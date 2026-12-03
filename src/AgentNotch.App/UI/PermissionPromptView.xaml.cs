@@ -17,7 +17,7 @@ public partial class PermissionPromptView
 
     private void OnAllow(object sender, RoutedEventArgs e)
     {
-        try { MainVm?.AllowActive(); }
+        try { MainVm?.AllowPrompt((sender as FrameworkElement)?.DataContext as PromptViewModel ?? DataContext as PromptViewModel); }
         catch (Exception ex) { AppLog.Write("allow click: " + ex.Message); }
     }
 

@@ -34,8 +34,11 @@ public static class ThemeManager
     /// <summary>A calm, icon-free version of the rounded island layout.</summary>
     public const string Minimal = "minimal";
 
+    /// <summary>Warm editorial stone and cream instrument panel with tinted status notch.</summary>
+    public const string Atelier = "atelier";
+
     /// <summary>Every selectable theme id, in the order the settings picker shows them.</summary>
-    public static readonly string[] All = { Island, Glass, Atari, AtariDark, Console, Minimal };
+    public static readonly string[] All = { Island, Glass, Atari, AtariDark, Console, Minimal, Atelier };
 
     /// <summary>
     /// Atari and Atari Dark are one choice in the picker plus a dark-mode switch;
@@ -62,6 +65,7 @@ public static class ThemeManager
         AtariDark => "AtariDark",
         Console => "Console",
         Minimal => "Minimal",
+        Atelier => "Atelier",
         _ => "Island",
     };
 

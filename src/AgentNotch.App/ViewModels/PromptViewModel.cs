@@ -8,6 +8,31 @@ namespace AgentNotch.App.ViewModels;
 
 public enum PromptKind { Permission, Question }
 
+/// <summary>
+/// Snapshot of what the overlay is actually displaying on screen right now.
+/// Kept distinct from the FIFO queue head (<see cref="MainViewModel.ActivePrompt"/>)
+/// so Ctrl+Y only ever targets a card that is genuinely visible, settled, and
+/// approvable at the moment the key is first pressed.
+/// </summary>
+public sealed record PromptPresentationSnapshot(
+    bool IsPanelVisible,
+    bool IsTransitioning,
+    PromptViewModel? DisplayedPrompt)
+{
+    public static readonly PromptPresentationSnapshot Hidden = new(false, false, null);
+
+    /// <summary>
+    /// The currently displayed permission card when the panel is visibly open and
+    /// not mid-transition; otherwise null.
+    /// </summary>
+    public PromptViewModel? ApprovablePermissionPrompt =>
+        IsPanelVisible
+        && !IsTransitioning
+        && DisplayedPrompt is { Kind: PromptKind.Permission } prompt
+            ? prompt
+            : null;
+}
+
 /// <summary>One selectable answer of an AskUserQuestion prompt.</summary>
 public sealed record QuestionOption(int Index, string Label, string Description, string HotkeyText);
 
@@ -20,6 +45,8 @@ public sealed record QuestionOption(int Index, string Label, string Description,
 public sealed class PromptViewModel
 {
     public HookRequest Request { get; }
+    public ApprovalTarget Target => Request.Target;
+    public bool CanApproveByShortcut => Kind == PromptKind.Permission && Request.SupportsIdentityBoundDecision;
     public PromptKind Kind { get; private set; }
     public string ToolName { get; }
 

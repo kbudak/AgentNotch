@@ -680,6 +680,8 @@
                                              IsChecked="{Binding Theme, Converter={StaticResource EqualsParam}, ConverterParameter=console, Mode=TwoWay}"/>
                                 <RadioButton GroupName="ctheme" Content="minimal" Style="{StaticResource ConsoleSegment}"
                                              IsChecked="{Binding Theme, Converter={StaticResource EqualsParam}, ConverterParameter=minimal, Mode=TwoWay}"/>
+                                <RadioButton GroupName="ctheme" Content="atelier" Style="{StaticResource ConsoleSegment}"
+                                             IsChecked="{Binding Theme, Converter={StaticResource EqualsParam}, ConverterParameter=atelier, Mode=TwoWay}"/>
                             </StackPanel>
                         </Grid>
 

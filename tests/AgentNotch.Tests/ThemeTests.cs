@@ -128,6 +128,8 @@ public class ThemeTests
     [InlineData(" GLASS ", ThemeManager.Glass)]
     [InlineData("minimal", ThemeManager.Minimal)]
     [InlineData(" MINIMAL ", ThemeManager.Minimal)]
+    [InlineData("atelier", ThemeManager.Atelier)]
+    [InlineData(" ATELIER ", ThemeManager.Atelier)]
     [InlineData("atari", ThemeManager.Atari)]
     [InlineData(" Atari ", ThemeManager.Atari)]
     [InlineData("atari-dark", ThemeManager.AtariDark)]
@@ -138,4 +140,20 @@ public class ThemeTests
     [InlineData("solarized", ThemeManager.Island)] // a hand-edited config must not unstyle the app
     public void UnknownThemeIdsFallBackToIsland(string? input, string expected)
         => Assert.Equal(expected, ThemeManager.Normalize(input));
+
+    [Fact]
+    public void SwitchingThemeRaisesStateKindAndShellStateForConverterRepaint()
+    {
+        var vm = new AgentNotch.App.ViewModels.MainViewModel();
+        vm.PreviewTheme(ThemeManager.Minimal);
+
+        var raised = new HashSet<string>();
+        vm.PropertyChanged += (_, e) => { if (e.PropertyName is not null) raised.Add(e.PropertyName); };
+
+        vm.PreviewTheme(ThemeManager.AtariDark);
+
+        Assert.Contains(nameof(vm.StateKind), raised);
+        Assert.Contains(nameof(vm.ShellState), raised);
+        Assert.Contains(nameof(vm.CollapsedParts), raised);
+    }
 }

@@ -20,10 +20,8 @@
         FontSize="12.5"
         Foreground="{DynamicResource TextPrimaryBrush}">
 
-    <!-- Fixed-size fully transparent window: the HWND never resizes, so the
-         expand/collapse animation happens purely in composition (no per-frame
-         window resizing = no jank). Null background keeps empty areas
-         click-through and hover-transparent; only the panel is interactive. -->
+    <!-- The HWND is sized at the ends of the transition. Null background lets
+         clicks pass through the gutters outside the panel. -->
     <Grid Margin="28,0,28,32" HorizontalAlignment="Center" VerticalAlignment="Top">
 
         <!-- Must match NotchPanel's size. A stretch caster fills the 640px host and
@@ -103,10 +101,44 @@
                         <RowDefinition Height="Auto"/>
                     </Grid.RowDefinitions>
 
-                    <!-- Row 0 (expanded only): gear at the top-right -->
-                    <Grid Grid.Row="0" Margin="14,7,10,0" HorizontalAlignment="Right"
-                          Visibility="{Binding IsExpanded, Converter={StaticResource BoolToVis}}">
-                        <Button Style="{StaticResource GhostButtonStyle}" Click="OnSettingsClick"
+                    <!-- Expanded header: request queue and session counts beside settings. -->
+                    <Border x:Name="ExpandedHeader" Grid.Row="0" ClipToBounds="True">
+                        <Border.Style>
+                            <Style TargetType="{x:Type Border}">
+                                <Setter Property="Visibility" Value="Collapsed"/>
+                                <Style.Triggers>
+                                    <DataTrigger Binding="{Binding IsExpanded}" Value="True">
+                                        <Setter Property="Visibility" Value="Visible"/>
+                                    </DataTrigger>
+                                    <DataTrigger Binding="{Binding Theme}" Value="minimal">
+                                        <Setter Property="Visibility" Value="Visible"/>
+                                    </DataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </Border.Style>
+                    <Grid Margin="14,7,10,0">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <ItemsControl ItemsSource="{Binding ExpandedStatusParts}" Margin="0,0,8,0"
+                                      VerticalAlignment="Center" ClipToBounds="True" Focusable="False">
+                            <ItemsControl.ItemsPanel>
+                                <ItemsPanelTemplate><StackPanel Orientation="Horizontal"/></ItemsPanelTemplate>
+                            </ItemsControl.ItemsPanel>
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate>
+                                    <StackPanel Orientation="Horizontal" Margin="0,0,14,0" VerticalAlignment="Center">
+                                        <Border Width="6" Height="6" Margin="0,0,6,0" VerticalAlignment="Center"
+                                                CornerRadius="{DynamicResource CountChipCornerRadius}"
+                                                Background="{Binding Kind, Converter={StaticResource StateKindBrush}}"/>
+                                        <TextBlock Text="{Binding Label}" FontSize="11.5" VerticalAlignment="Center"
+                                                   Foreground="{DynamicResource TextSecondaryBrush}"/>
+                                    </StackPanel>
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+                        <Button Grid.Column="1" Style="{StaticResource GhostButtonStyle}" Click="OnSettingsClick"
                                 VerticalAlignment="Center" HorizontalAlignment="Right">
                             <Grid>
                                 <Border Width="24" Height="24" IsHitTestVisible="False"
@@ -124,6 +156,7 @@
                             </Grid>
                         </Button>
                     </Grid>
+                    </Border>
 
                     <!-- Confirmation of what the notch just sent back; replaces the
                          normal pill content for a couple of seconds. Deliberately
@@ -343,16 +376,25 @@
                 <ui:BuddyScene
                                State="{Binding BuddyState}" Agent="{Binding LeadAgent}"
                                Project="{Binding LeadProjectName}"
+                               Activity="{Binding LeadSession, Converter={StaticResource SessionSubtitle}}"
                                MouseLeftButtonDown="OnBuddyClick"
                                IsExpanded="{Binding IsExpanded}"
                                Visibility="{Binding Theme, Converter={StaticResource ThemeVisibility}, ConverterParameter=minimal}">
                     <ui:BuddyScene.Style>
                         <Style TargetType="{x:Type ui:BuddyScene}">
-                            <Setter Property="Height" Value="38"/>
+                            <Setter Property="Height" Value="{x:Static ui:BuddyScene.CompactHeight}"/>
                             <Style.Triggers>
                                 <DataTrigger Binding="{Binding IsExpanded}" Value="True">
-                                    <Setter Property="Height" Value="76"/>
+                                    <Setter Property="Height" Value="{x:Static ui:BuddyScene.OpenHeight}"/>
                                 </DataTrigger>
+                                <MultiDataTrigger>
+                                    <MultiDataTrigger.Conditions>
+                                        <Condition Binding="{Binding IsExpanded}" Value="True"/>
+                                        <Condition Binding="{Binding LeadSession, Converter={StaticResource NullToVisibility}}" Value="Visible"/>
+                                    </MultiDataTrigger.Conditions>
+                                    <Setter Property="Cursor" Value="Hand"/>
+                                    <Setter Property="ToolTip" Value="Oturuma git"/>
+                                </MultiDataTrigger>
                             </Style.Triggers>
                         </Style>
                     </ui:BuddyScene.Style>
@@ -456,6 +498,165 @@
                     </StackPanel>
                 </Grid>
 
+                <!-- ============ Collapsed status pill (atelier) ============
+                     Editorial warm stone notch that softly tints per state (Idle cream,
+                     Working pale blue, NeedsYou warm amber, Finished soft sage, Toast
+                     rich forest/crimson) with a crisp 2px bottom accent line. -->
+                <Border x:Name="AtelierLine" Height="32" CornerRadius="0,0,13,13" ClipToBounds="True">
+                    <Border.Style>
+                        <Style TargetType="{x:Type Border}">
+                            <Setter Property="Visibility" Value="Collapsed"/>
+                            <Setter Property="Background" Value="#FFF2EEE6"/>
+                            <Style.Triggers>
+                                <MultiDataTrigger>
+                                    <MultiDataTrigger.Conditions>
+                                        <Condition Binding="{Binding Theme}" Value="atelier"/>
+                                        <Condition Binding="{Binding IsExpanded}" Value="False"/>
+                                    </MultiDataTrigger.Conditions>
+                                    <Setter Property="Visibility" Value="Visible"/>
+                                </MultiDataTrigger>
+                                <MultiDataTrigger>
+                                    <MultiDataTrigger.Conditions>
+                                        <Condition Binding="{Binding HasToast}" Value="False"/>
+                                        <Condition Binding="{Binding StateKind}" Value="working"/>
+                                    </MultiDataTrigger.Conditions>
+                                    <Setter Property="Background" Value="#FFE6EFFB"/>
+                                </MultiDataTrigger>
+                                <MultiDataTrigger>
+                                    <MultiDataTrigger.Conditions>
+                                        <Condition Binding="{Binding HasToast}" Value="False"/>
+                                        <Condition Binding="{Binding StateKind}" Value="needsyou"/>
+                                    </MultiDataTrigger.Conditions>
+                                    <Setter Property="Background" Value="#FFFAEBCE"/>
+                                </MultiDataTrigger>
+                                <MultiDataTrigger>
+                                    <MultiDataTrigger.Conditions>
+                                        <Condition Binding="{Binding HasToast}" Value="False"/>
+                                        <Condition Binding="{Binding StateKind}" Value="prompt"/>
+                                    </MultiDataTrigger.Conditions>
+                                    <Setter Property="Background" Value="#FFFAEBCE"/>
+                                </MultiDataTrigger>
+                                <MultiDataTrigger>
+                                    <MultiDataTrigger.Conditions>
+                                        <Condition Binding="{Binding HasToast}" Value="False"/>
+                                        <Condition Binding="{Binding StateKind}" Value="finished"/>
+                                    </MultiDataTrigger.Conditions>
+                                    <Setter Property="Background" Value="#FFE4F3EA"/>
+                                </MultiDataTrigger>
+                                <MultiDataTrigger>
+                                    <MultiDataTrigger.Conditions>
+                                        <Condition Binding="{Binding HasToast}" Value="True"/>
+                                        <Condition Binding="{Binding ToastKind}" Value="ok"/>
+                                    </MultiDataTrigger.Conditions>
+                                    <Setter Property="Background" Value="#FF1F4A34"/>
+                                </MultiDataTrigger>
+                                <MultiDataTrigger>
+                                    <MultiDataTrigger.Conditions>
+                                        <Condition Binding="{Binding HasToast}" Value="True"/>
+                                        <Condition Binding="{Binding ToastKind}" Value="deny"/>
+                                    </MultiDataTrigger.Conditions>
+                                    <Setter Property="Background" Value="#FF682525"/>
+                                </MultiDataTrigger>
+                                <MultiDataTrigger>
+                                    <MultiDataTrigger.Conditions>
+                                        <Condition Binding="{Binding HasToast}" Value="True"/>
+                                        <Condition Binding="{Binding ToastKind}" Value="pass"/>
+                                    </MultiDataTrigger.Conditions>
+                                    <Setter Property="Background" Value="#FF263854"/>
+                                </MultiDataTrigger>
+                            </Style.Triggers>
+                        </Style>
+                    </Border.Style>
+
+                    <Grid>
+                        <!-- Thin bottom state accent bar (only while active/finished/needsyou, never toast or idle) -->
+                        <Border Height="2" VerticalAlignment="Bottom" HorizontalAlignment="Stretch"
+                                Margin="22,0" CornerRadius="1"
+                                Background="{Binding StateKind, Converter={StaticResource StateKindBrush}}">
+                            <Border.Style>
+                                <Style TargetType="{x:Type Border}">
+                                    <Setter Property="Visibility" Value="Visible"/>
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding StateKind}" Value="idle">
+                                            <Setter Property="Visibility" Value="Collapsed"/>
+                                        </DataTrigger>
+                                        <DataTrigger Binding="{Binding HasToast}" Value="True">
+                                            <Setter Property="Visibility" Value="Collapsed"/>
+                                        </DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </Border.Style>
+                        </Border>
+
+                        <!-- Toast confirmation flash -->
+                        <TextBlock Margin="14,0" VerticalAlignment="Center" HorizontalAlignment="Center"
+                                   TextTrimming="CharacterEllipsis" FontSize="12" FontWeight="SemiBold"
+                                   Foreground="#FFFFFFFF"
+                                   Visibility="{Binding HasToast, Converter={StaticResource BoolToVis}}">
+                            <Run Text="{Binding ToastKind, Converter={StaticResource ToastGlyph}, Mode=OneWay}"/>
+                            <Run Text=" "/>
+                            <Run Text="{Binding ToastText, Mode=OneWay}"/>
+                        </TextBlock>
+
+                        <!-- Normal collapsed status row -->
+                        <Grid Margin="14,0,12,0"
+                              Visibility="{Binding HasToast, Converter={StaticResource BoolToCollapsed}}">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+
+                            <!-- Left glyph: // brand when idle, spinner when working, ! when needsyou/prompt, ✓ when finished -->
+                            <Grid Grid.Column="0" Width="16" Height="16" VerticalAlignment="Center">
+                                <Path Data="M 4,11 L 7,1 L 9,1 L 6,11 Z M 9,11 L 12,1 L 14,1 L 11,11 Z"
+                                      Width="13" Height="11" Stretch="Uniform" VerticalAlignment="Center"
+                                      Fill="#FF1D1C1A"
+                                      Visibility="{Binding StateKind, Converter={StaticResource StateVisibility}, ConverterParameter=idle}"/>
+                                <ui:PixelSpinner Width="13" Height="13"
+                                                 Foreground="#FF2563EB"
+                                                 Visibility="{Binding StateKind, Converter={StaticResource StateVisibility}, ConverterParameter=working}"/>
+                                <Border Width="15" Height="15" CornerRadius="8" Background="#FFD97706"
+                                        VerticalAlignment="Center" HorizontalAlignment="Center">
+                                    <Border.Style>
+                                        <Style TargetType="{x:Type Border}">
+                                            <Setter Property="Visibility" Value="Collapsed"/>
+                                            <Style.Triggers>
+                                                <DataTrigger Binding="{Binding StateKind}" Value="needsyou">
+                                                    <Setter Property="Visibility" Value="Visible"/>
+                                                </DataTrigger>
+                                                <DataTrigger Binding="{Binding StateKind}" Value="prompt">
+                                                    <Setter Property="Visibility" Value="Visible"/>
+                                                </DataTrigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </Border.Style>
+                                    <TextBlock Text="!" FontSize="10" FontWeight="Bold" Foreground="#FFFFFFFF"
+                                               HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                </Border>
+                                <Border Width="15" Height="15" CornerRadius="8" Background="#FF16874B"
+                                        VerticalAlignment="Center" HorizontalAlignment="Center"
+                                        Visibility="{Binding StateKind, Converter={StaticResource StateVisibility}, ConverterParameter=finished}">
+                                    <TextBlock Text="✓" FontSize="9.5" FontWeight="Bold" Foreground="#FFFFFFFF"
+                                               HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                </Border>
+                            </Grid>
+
+                            <!-- Center editorial label -->
+                            <TextBlock Grid.Column="1" Text="{Binding AtelierPillText}"
+                                       FontSize="12" FontWeight="SemiBold"
+                                       HorizontalAlignment="Center" VerticalAlignment="Center"
+                                       Margin="6,0" TextTrimming="CharacterEllipsis"
+                                       Foreground="#FF1D1C1A"/>
+
+                            <!-- Right subtle chevron -->
+                            <Path Grid.Column="2" Data="M 1,2 L 5,6 L 9,2"
+                                  Width="9" Height="6" Stretch="Uniform" VerticalAlignment="Center"
+                                  Stroke="#FF7C766E" StrokeThickness="1.5" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
+                        </Grid>
+                    </Grid>
+                </Border>
+
                 <!-- ============ Expanded content ============ -->
                 <!-- Curtain reveal: RevealHost's Height is animated from code-behind
                      (0 ⇄ content height) while ClipToBounds hides the rest — the content
@@ -472,11 +673,18 @@
                     <StackPanel Width="560"
                                 Visibility="{Binding Theme, Converter={StaticResource ThemeVisibility}, ConverterParameter=island}">
 
-                    <!-- Plan limits now live in the pill header (top line); nothing here. -->
-
                     <!-- Settings flyout (gear-toggled) -->
-                    <Grid Margin="4,8,4,0"
-                          Visibility="{Binding SettingsOpen, Converter={StaticResource BoolToVis}}">
+                    <Grid Visibility="{Binding SettingsOpen, Converter={StaticResource BoolToVis}}">
+                    <Grid.Style>
+                        <Style TargetType="{x:Type Grid}">
+                            <Setter Property="Margin" Value="4,8,4,0"/>
+                            <Style.Triggers>
+                                <DataTrigger Binding="{Binding Theme}" Value="minimal">
+                                    <Setter Property="Margin" Value="4,8,4,8"/>
+                                </DataTrigger>
+                            </Style.Triggers>
+                        </Style>
+                    </Grid.Style>
                     <Border IsHitTestVisible="False" Margin="{DynamicResource HardShadowOffset}"
                             CornerRadius="{DynamicResource CardCornerRadius}"
                             Background="{DynamicResource HardShadowBrush}"/>
@@ -557,6 +765,9 @@
                                         <RadioButton GroupName="notchtheme" Content="Minimal"
                                                      Style="{StaticResource SegmentRadioStyle}"
                                                      IsChecked="{Binding Theme, Converter={StaticResource EqualsParam}, ConverterParameter=minimal, Mode=TwoWay}"/>
+                                        <RadioButton GroupName="notchtheme" Content="Atelier"
+                                                     Style="{StaticResource SegmentRadioStyle}"
+                                                     IsChecked="{Binding Theme, Converter={StaticResource EqualsParam}, ConverterParameter=atelier, Mode=TwoWay}"/>
                                     </StackPanel>
                                 </Border>
                             </Grid>
@@ -659,13 +870,9 @@
                             <ui:SessionsView.Style>
                                 <Style TargetType="{x:Type ui:SessionsView}">
                                     <Style.Triggers>
-                                        <MultiDataTrigger>
-                                            <MultiDataTrigger.Conditions>
-                                                <Condition Binding="{Binding Theme}" Value="minimal"/>
-                                                <Condition Binding="{Binding Sessions.Count}" Value="0"/>
-                                            </MultiDataTrigger.Conditions>
+                                        <DataTrigger Binding="{Binding Sessions.Count}" Value="0">
                                             <Setter Property="Visibility" Value="Collapsed"/>
-                                        </MultiDataTrigger>
+                                        </DataTrigger>
                                         <MultiDataTrigger>
                                             <MultiDataTrigger.Conditions>
                                                 <Condition Binding="{Binding Theme}" Value="minimal"/>
@@ -681,6 +888,8 @@
 
                     <ui:ConsoleBodyView
                         Visibility="{Binding Theme, Converter={StaticResource ThemeVisibility}, ConverterParameter=console}"/>
+                    <ui:AtelierBodyView
+                        Visibility="{Binding Theme, Converter={StaticResource ThemeVisibility}, ConverterParameter=atelier}"/>
                     </StackPanel>
                 </Grid>
 

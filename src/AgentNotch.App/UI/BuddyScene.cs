@@ -1,397 +1,523 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
 using System.Windows;
+using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Threading;
 
 namespace AgentNotch.App.UI;
 
-/// <summary>One vector character with distinct idle, reasoning, execution,
-/// question, approval and completion choreography, at both notch sizes.</summary>
+/// <summary>The Minimal notch's full-bleed scene and state-driven Buddy.</summary>
 public sealed class BuddyScene : FrameworkElement
 {
+    public const double CompactHeight = 40;
+    public const double OpenHeight = 94;
+    internal const int OpenDuration = 260;
+    internal const int CloseDuration = 210;
+    internal static readonly IEasingFunction MorphEase = Freeze(new CubicEase { EasingMode = EasingMode.EaseInOut });
+
     public static readonly DependencyProperty StateProperty = DependencyProperty.Register(
         nameof(State), typeof(string), typeof(BuddyScene),
         new FrameworkPropertyMetadata("idle", FrameworkPropertyMetadataOptions.AffectsRender, OnStateChanged));
-    public static readonly DependencyProperty AgentProperty = DependencyProperty.Register(
-        nameof(Agent), typeof(string), typeof(BuddyScene),
-        new FrameworkPropertyMetadata("", FrameworkPropertyMetadataOptions.AffectsRender));
-    public static readonly DependencyProperty ProjectProperty = DependencyProperty.Register(
-        nameof(Project), typeof(string), typeof(BuddyScene),
-        new FrameworkPropertyMetadata("", FrameworkPropertyMetadataOptions.AffectsRender));
+    public static readonly DependencyProperty AgentProperty = CaptionProperty(nameof(Agent));
+    public static readonly DependencyProperty ProjectProperty = CaptionProperty(nameof(Project));
+    public static readonly DependencyProperty ActivityProperty = CaptionProperty(nameof(Activity));
     public static readonly DependencyProperty IsExpandedProperty = DependencyProperty.Register(
         nameof(IsExpanded), typeof(bool), typeof(BuddyScene),
-        new FrameworkPropertyMetadata(false, FrameworkPropertyMetadataOptions.AffectsRender, OnExpansionChanged));
+        new PropertyMetadata(false, OnExpansionChanged));
+    private static readonly DependencyProperty ExpansionProperty = DependencyProperty.Register(
+        "Expansion", typeof(double), typeof(BuddyScene),
+        new FrameworkPropertyMetadata(0d, FrameworkPropertyMetadataOptions.AffectsRender));
+
     public string State { get => (string)GetValue(StateProperty); set => SetValue(StateProperty, value); }
     public string Agent { get => (string)GetValue(AgentProperty); set => SetValue(AgentProperty, value); }
     public string Project { get => (string)GetValue(ProjectProperty); set => SetValue(ProjectProperty, value); }
+    public string Activity { get => (string)GetValue(ActivityProperty); set => SetValue(ActivityProperty, value); }
     public bool IsExpanded { get => (bool)GetValue(IsExpandedProperty); set => SetValue(IsExpandedProperty, value); }
+
+    private static DependencyProperty CaptionProperty(string name) => DependencyProperty.Register(
+        name, typeof(string), typeof(BuddyScene),
+        new FrameworkPropertyMetadata("", FrameworkPropertyMetadataOptions.AffectsRender,
+            (obj, _) => ((BuddyScene)obj)._caption = null));
+
+    private static readonly Brush BodyFill = Freeze(new LinearGradientBrush(
+        new GradientStopCollection
+        {
+            new(ParseColor("#FAFCFF"), 0),
+            new(ParseColor("#E5EFFF"), .55),
+            new(ParseColor("#AEC6EC"), 1),
+        }, new Point(.38, 0), new Point(.63, 1)));
+    private static readonly Brush Reflection = Freeze(new LinearGradientBrush(
+        ParseColor("#D8FFFFFF"), Colors.Transparent, new Point(.5, 0), new Point(.5, 1)));
+    private static readonly Brush Shadow = Ink("#42030815");
+    private static readonly Brush Eye = Ink("#1B2B46");
+    private static readonly Brush EyeLight = Ink("#E5F0FF");
+    private static readonly Brush Cream = Ink("#F3F8FF");
+    private static readonly Brush Blush = Ink("#E9AEC4");
+    private static readonly Brush TitleInk = Ink("#F1F5FF");
+    private static readonly Brush DetailInk = Ink("#A8B5CE");
+    private static readonly Brush JumpSurface = Ink("#15B7CDFF");
+    private static readonly Brush JumpHover = Ink("#32B7CDFF");
+    private static readonly Pen FaceOutline = Line(Ink("#CFDEF7"), .65);
+    private static readonly Pen FaceLine = Line(Eye, 1.7);
+    private static readonly Pen WhiteLine = Line(Cream, 1.4);
+    private static readonly Pen BadgeInk = Line(Ink("#172239"), 1.8);
+    private static readonly Pen Rim = Line(Ink("#2AC7D8FF"), 1);
+    private static readonly Geometry Body = Shape("M-26,-2 C-26,-14 -19,-18 0,-18 C19,-18 26,-14 26,-2 C26,11 21,17 0,17 C-21,17 -26,11 -26,-2Z");
+    private static readonly Geometry Highlight = Shape("M-20,-9 Q-19,-15 0,-15 Q17,-15 20,-10 Q9,-13 -1,-12 Q-14,-12 -20,-9Z");
+    private static readonly Geometry Smile = Shape("M-3,8 Q0,11 3,8");
+    private static readonly Geometry HappyFace = Shape("M-14,2 Q-10,-3 -6,2 M6,2 Q10,-3 14,2 M-4,7 Q0,11 4,7");
+    private static readonly Geometry ThoughtBadge = Shape("M-5,-8 H5 A5,5 0 0 1 10,-3 V2 A5,5 0 0 1 5,7 H2 L-2,10 L-1,7 H-5 A5,5 0 0 1 -10,2 V-3 A5,5 0 0 1 -5,-8Z");
+    private static readonly Geometry WorkArc = Shape("M0,-4.6 A4.6,4.6 0 1 1 -4.25,1.76");
+    private static readonly Geometry Question = Shape("M-2.7,-2.6 C-2.7,-6 3.4,-6 3.4,-2.6 C3.4,-.5 0,-.5 0,2 M0,5 H.1");
+    private static readonly Geometry Approval = Shape("M0,-4.7 V1.2 M0,4.6 H.1");
+    private static readonly Geometry Check = Shape("M-4,0 L-1.1,3 L4.5,-3.6");
+    private static readonly Geometry Jump = Shape("M-3.5,3.5 L3.5,-3.5 M-1,-3.5 H3.5 V1");
+    private static readonly Typeface TitleTypeface = MakeTypeface(FontWeights.SemiBold);
+    private static readonly Typeface DetailTypeface = MakeTypeface(FontWeights.Normal);
+
+    private static readonly Tone Idle = new("#A2B1CF");
+    private static readonly Tone Thinking = new("#79A9FF");
+    private static readonly Tone Working = new("#62C7FF");
+    private static readonly Tone Waiting = new("#FFC583");
+    private static readonly Tone Permission = new("#CFACFF");
+    private static readonly Tone Finished = new("#80E5B9");
+    private static readonly Brush BlueBadge = Ink("#285FAF");
 
     private readonly DispatcherTimer _clock;
     private readonly Stopwatch _watch = Stopwatch.StartNew();
-    private double _changedAt, _expandedAt, _expandFrom;
-    private Color _fromColor = Color.FromRgb(142, 161, 202);
-    private double Time => _watch.Elapsed.TotalSeconds;
-    private double Age => Math.Max(0, Time - _changedAt);
-    private static readonly Dictionary<string, SolidColorBrush> Brushes = new();
-    private static readonly Geometry Body = FrozenGeometry(
-        "M 0,15 C -1,4 5,0 17,0 C 28,-1 45,-1 49,7 C 52,14 52,26 48,33 C 44,39 34,38 25,38 C 13,39 3,39 1,30 Z");
-    private static readonly Brush BodyFill = Freeze(new LinearGradientBrush(
-        new GradientStopCollection {
-            new GradientStop(Color.FromRgb(255, 255, 255), 0),
-            new GradientStop(Color.FromRgb(240, 245, 254), .52),
-            new GradientStop(Color.FromRgb(181, 206, 244), 1)
-        }, new Point(.2, 0), new Point(.65, 1)));
-    private static readonly Brush BodyHighlight = Freeze(new LinearGradientBrush(
-        Color.FromArgb(210,255,255,255), Colors.Transparent, 90));
-    private static readonly Brush CrownBrush = Freeze(new LinearGradientBrush(
-        Color.FromArgb(22,168,196,255), Colors.Transparent, new Point(.5,0), new Point(.5,1)));
-    private static readonly Pen BodyOutlinePen = Freeze(new Pen(Ink("#DBE7FF"), .65));
-    private static readonly Pen SmilePen = Freeze(new Pen(Ink("#253149"), 1.8));
-    private static readonly Pen StarGlintPen = Freeze(new Pen(Ink("#C8D7F1"), .5));
-    private static readonly Geometry SmileGeometry = BuildSmileGeometry();
-    private static readonly CultureInfo TrCulture = CultureInfo.GetCultureInfo("tr-TR");
-    private static readonly FontFamily SegoeFont = new("Segoe UI");
-    private static readonly Typeface SegoeRegular = new(SegoeFont, FontStyles.Normal, FontWeights.Normal, FontStretches.Normal);
-    private static readonly Typeface SegoeSemiBold = new(SegoeFont, FontStyles.Normal, FontWeights.SemiBold, FontStretches.Normal);
+    private double _stateAt = double.NegativeInfinity;
+    private Tone _previousTone = Idle;
+    private bool _motion;
+    private Sky? _sky;
+    private Caption? _caption;
 
-    private static Geometry BuildSmileGeometry()
-    {
-        var smile = new StreamGeometry();
-        using (var c = smile.Open())
-        {
-            c.BeginFigure(new Point(12,23), false, false);
-            c.QuadraticBezierTo(new Point(16,16),new Point(20,23),true,false);
-            c.BeginFigure(new Point(30,23), false, false);
-            c.QuadraticBezierTo(new Point(34,16),new Point(38,23),true,false);
-            c.BeginFigure(new Point(21,28), false, false);
-            c.QuadraticBezierTo(new Point(25,32),new Point(29,28),true,false);
-        }
-        smile.Freeze();
-        return smile;
-    }
+    private double Time => _watch.Elapsed.TotalSeconds;
+    private double Expansion => (double)GetValue(ExpansionProperty);
 
     public BuddyScene()
     {
-        _clock = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(50) };
-        _clock.Tick += (_, _) => InvalidateVisual();
-        Loaded += (_, _) => SyncClock();
-        Unloaded += (_, _) => _clock.Stop();
-        IsVisibleChanged += (_, _) => SyncClock();
+        _clock = new DispatcherTimer(DispatcherPriority.Background);
+        _clock.Tick += (_, _) =>
+        {
+            UpdateCadence();
+            InvalidateVisual();
+        };
+        Loaded += (_, _) =>
+        {
+            SystemParameters.StaticPropertyChanged += OnSystemPreferenceChanged;
+            SyncMotion();
+        };
+        Unloaded += (_, _) =>
+        {
+            SystemParameters.StaticPropertyChanged -= OnSystemPreferenceChanged;
+            _clock.Stop();
+        };
+        IsVisibleChanged += (_, _) => SyncMotion();
         ClipToBounds = true;
     }
-    private void SyncClock()
+
+    private void OnSystemPreferenceChanged(object? sender, PropertyChangedEventArgs e)
     {
-        if (IsLoaded && IsVisible)
+        if (e.PropertyName == nameof(SystemParameters.ClientAreaAnimation))
+            Dispatcher.InvokeAsync(SyncMotion);
+    }
+
+    private void SyncMotion()
+    {
+        _motion = IsLoaded && IsVisible && SystemParameters.ClientAreaAnimation;
+        if (_motion)
         {
-            // Idle collapsed only needs a gentle 10fps breathe instead of 20fps CPU blits.
-            _clock.Interval = (!IsExpanded && State == "idle")
-                ? TimeSpan.FromMilliseconds(100)
-                : TimeSpan.FromMilliseconds(50);
+            UpdateCadence();
             _clock.Start();
         }
-        else _clock.Stop();
+        else
+        {
+            _clock.Stop();
+            BeginAnimation(HeightProperty, null);
+            BeginAnimation(ExpansionProperty, null);
+        }
+        InvalidateVisual();
     }
+
+    private void UpdateCadence()
+    {
+        // Most of the day the small notch is calm. Raise the cadence only for
+        // meaningful motion, then settle back down after the completion burst.
+        int interval = State switch
+        {
+            "thinking" or "working" => 33,
+            "needsyou" or "prompt" => 50,
+            "finished" when Time - _stateAt < 1.5 => 33,
+            _ => IsExpanded ? 80 : 125,
+        };
+        var cadence = TimeSpan.FromMilliseconds(interval);
+        if (_clock.Interval != cadence) _clock.Interval = cadence;
+    }
+
     private static void OnStateChanged(DependencyObject obj, DependencyPropertyChangedEventArgs e)
     {
         var scene = (BuddyScene)obj;
-        scene._fromColor = scene.CurrentColor(e.OldValue as string);
-        scene._changedAt = scene.Time;
-        scene.SyncClock();
+        scene._previousTone = GetTone(e.OldValue as string);
+        scene._stateAt = scene.Time;
+        scene._caption = null;
+        if (scene._motion) scene.UpdateCadence();
     }
+
     private static void OnExpansionChanged(DependencyObject obj, DependencyPropertyChangedEventArgs e)
     {
         var scene = (BuddyScene)obj;
-        scene._expandFrom = scene.Expansion((bool)e.OldValue);
-        scene._expandedAt = scene.Time;
-        scene.SyncClock();
-        if (scene.IsLoaded)
-            scene.BeginAnimation(HeightProperty, new DoubleAnimation(
-                scene.ActualHeight, (bool)e.NewValue ? 76 : 38, TimeSpan.FromMilliseconds(180))
-            { EasingFunction = new SineEase { EasingMode = EasingMode.EaseInOut } });
-    }
-    private double Expansion(bool expanded)
-    {
-        var p = Math.Clamp((Time-_expandedAt)/.18,0,1);
-        var eased = (1-Math.Cos(p*Math.PI))/2;
-        return _expandFrom + ((expanded ? 1 : 0)-_expandFrom)*eased;
+        bool expanded = (bool)e.NewValue;
+        double from = scene.Expansion;
+        double to = expanded ? 1 : 0;
+        scene.SetValue(ExpansionProperty, to);
+        if (!scene._motion) return;
+        int duration = expanded ? OpenDuration : CloseDuration;
+        scene.BeginAnimation(ExpansionProperty, Morph(from, to, duration));
+        scene.BeginAnimation(HeightProperty, Morph(scene.ActualHeight, expanded ? OpenHeight : CompactHeight, duration));
+        scene.UpdateCadence();
     }
 
-    private static Color StateColor(string state) => (Color)ColorConverter.ConvertFromString(state switch {
-        "thinking" => "#6D9EFF", "working" => "#6ACBFF",
-        "needsyou" => "#FFC087", "prompt" => "#E8ACFF",
-        "finished" => "#7CE6BA", _ => "#8EA1CA"
-    });
-    private Color CurrentColor(string? state = null)
+    private static DoubleAnimation Morph(double from, double to, int ms) =>
+        new(from, to, TimeSpan.FromMilliseconds(ms)) { EasingFunction = MorphEase, FillBehavior = FillBehavior.Stop };
+
+    private static Tone GetTone(string? state) => state switch
     {
-        var to = StateColor(state ?? State);
-        double p = Math.Clamp(Age / .5, 0, 1);
-        return Color.FromRgb((byte)(_fromColor.R + (to.R-_fromColor.R)*p),
-            (byte)(_fromColor.G + (to.G-_fromColor.G)*p),
-            (byte)(_fromColor.B + (to.B-_fromColor.B)*p));
+        "thinking" => Thinking,
+        "working" => Working,
+        "needsyou" => Waiting,
+        "prompt" => Permission,
+        "finished" => Finished,
+        _ => Idle,
+    };
+
+    protected override void OnMouseEnter(MouseEventArgs e)
+    {
+        base.OnMouseEnter(e);
+        InvalidateVisual();
     }
-    private static T Freeze<T>(T value) where T : Freezable { value.Freeze(); return value; }
-    private static Geometry FrozenGeometry(string data) => Freeze(Geometry.Parse(data));
-    private static SolidColorBrush Ink(string color)
+
+    protected override void OnMouseLeave(MouseEventArgs e)
     {
-        if (!Brushes.TryGetValue(color, out var brush))
-            Brushes[color] = brush = Freeze(new SolidColorBrush((Color)ColorConverter.ConvertFromString(color)));
-        return brush;
-    }
-    private static void Stroke(DrawingContext dc, Brush ink, double thickness, params Point[] points)
-    {
-        var path = new StreamGeometry();
-        using (var context = path.Open())
-        {
-            context.BeginFigure(points[0], false, false);
-            context.PolyLineTo(points.Skip(1).ToArray(), true, false);
-        }
-        path.Freeze();
-        var pen = new Pen(ink, thickness) { StartLineCap = PenLineCap.Round, EndLineCap = PenLineCap.Round };
-        pen.Freeze();
-        dc.DrawGeometry(null, pen, path);
+        base.OnMouseLeave(e);
+        InvalidateVisual();
     }
 
     protected override void OnRender(DrawingContext dc)
     {
-        base.OnRender(dc);
-        double width = ActualWidth, height = ActualHeight, t = Time, age = Age;
+        double width = ActualWidth;
+        double height = ActualHeight;
         if (width < 60 || height < 20) return;
-        bool compact = !IsExpanded, active = State is "thinking" or "working";
-        bool waiting = State is "needsyou" or "prompt", done = State == "finished";
-        double expansion = Expansion(IsExpanded);
-        var accent = Freeze(new SolidColorBrush(CurrentColor()));
-        var center = new Point(width/2+(48-width/2)*expansion, height/2+2);
-        DrawSky(dc, width, height, center, accent, t, active);
 
-        double scale = .65 + .39*expansion;
-        // Brief spring on state change and on expansion; loops use softer breathing.
-        double arrival = 1 + .07 * Math.Exp(-age*4) * Math.Sin(age*13);
-        double hover = 1 + .035 * Math.Exp(-Math.Max(0,t-_expandedAt)*5) * Math.Sin((t-_expandedAt)*12);
-        double breathe = 1 + .012 * Math.Sin(t*1.7);
-        double bob = State switch {
-            "thinking" => Math.Sin(t*2)*1.1,
-            "working" => Math.Sin(t*3.4)*1.6,
-            "needsyou" or "prompt" => Math.Sin(t*2.3)*1.7,
-            "finished" when age < 2.2 => -Math.Abs(Math.Sin(age*5))*4*Math.Exp(-age*.65),
-            _ => Math.Sin(t*1.3)*.8
-        };
-        double tilt = State switch {
-            "thinking" => -5+Math.Sin(t*1.4)*2,
-            "working" => Math.Sin(t*3)*3,
-            "needsyou" or "prompt" => Math.Sin(t*1.8)*6,
-            "finished" => Math.Sin(t*1.6)*2,
-            _ => Math.Sin(t*.8)*2.5
-        };
+        double open = Expansion;
+        double t = _motion ? Time : 0;
+        double age = _motion ? Time - _stateAt : double.PositiveInfinity;
+        Tone tone = GetTone(State);
+        var center = new Point(Lerp(width / 2, 57, open), height / 2 + 2);
 
-        dc.PushOpacity(.2);
-        dc.DrawEllipse(accent, null, new Point(center.X, center.Y+19*scale), 21*scale, 2*scale);
-        dc.Pop();
-        dc.PushTransform(new TranslateTransform(center.X, center.Y+bob*scale));
-        dc.PushTransform(new ScaleTransform(scale*arrival*hover*breathe, scale*arrival*hover/breathe));
-        DrawAura(dc, accent, t, age);
-        dc.PushTransform(new RotateTransform(tilt));
-        dc.PushTransform(new TranslateTransform(-25,-19));
-        dc.DrawGeometry(BodyFill, BodyOutlinePen, Body);
-        dc.DrawRoundedRectangle(BodyHighlight, null, new Rect(7,3,33,6), 5,5);
-        // Rosy cheeks and expressive eyes make the icon read as a character.
-        dc.PushOpacity(waiting || done ? .75 : .35);
-        dc.DrawEllipse(Ink("#F9B6CB"),null,new Point(10,26),3.2,1.4);
-        dc.DrawEllipse(Ink("#F9B6CB"),null,new Point(40,26),3.2,1.4);
-        dc.Pop();
+        DrawSky(dc, width, height, center, tone, t, age);
+        DrawBuddy(dc, center, tone, open, t, age);
+        if (open > .08) DrawCaption(dc, height, open, tone);
+    }
 
-        double blink = t % 4.1 > 3.94 ? .55 : 1;
-        if (done)
+    private void DrawSky(DrawingContext dc, double width, double height, Point center, Tone tone, double t, double age)
+    {
+        // Retained star layers are rebuilt only when the notch changes size.
+        // A running frame just translates and fades the already-built drawings.
+        int w = (int)Math.Ceiling(width);
+        int h = (int)Math.Ceiling(height);
+        if (_sky is null || _sky.Width != w || _sky.Height != h)
+            _sky = new Sky(w, h);
+
+        dc.PushClip(_sky.Clip);
+        dc.DrawRectangle(Brushes.Transparent, null, new Rect(0, 0, width, height));
+        var glow = new Point(center.X, center.Y + 4);
+        double fade = Math.Clamp(age / .32, 0, 1);
+        if (fade < 1)
         {
-            dc.DrawGeometry(null, SmilePen, SmileGeometry);
+            dc.PushOpacity(1 - fade);
+            dc.DrawEllipse(_previousTone.Glow, null, glow, 112, height * .78);
+            dc.Pop();
         }
+        dc.PushOpacity(fade);
+        dc.DrawEllipse(tone.Glow, null, glow, 112, height * .78);
+        dc.Pop();
+        dc.DrawLine(Rim, new Point(0, .5), new Point(width, .5));
+
+        for (int i = 0; i < _sky.Layers.Length; i++)
+        {
+            double phase = t * (.54 + i * .12) + i * 2.1;
+            dc.PushOpacity(.38 + .24 * (.5 + .5 * Math.Sin(phase)));
+            dc.PushTransform(new TranslateTransform(Math.Sin(phase * .72) * 3, Math.Cos(phase) * 1.1));
+            dc.DrawDrawing(_sky.Layers[i]);
+            dc.Pop();
+            dc.Pop();
+        }
+        dc.Pop();
+    }
+
+    private void DrawBuddy(DrawingContext dc, Point center, Tone tone, double open, double t, double age)
+    {
+        bool waiting = State is "needsyou" or "prompt";
+        bool done = State == "finished";
+        double wave = State switch
+        {
+            "thinking" => Math.Sin(t * 2.3),
+            "working" => Math.Sin(t * 4.6),
+            "needsyou" or "prompt" => Math.Sin(t * 2.4),
+            _ => Math.Sin(t * 1.5),
+        };
+        double entrance = age < .55 ? Math.Sin(age * 11) * Math.Exp(-age * 6) : 0;
+        double hop = done && age < .66 ? -8 * Math.Sin(Math.PI * age / .66) : 0;
+        double bob = wave * (State == "working" ? 1.6 : 1) + hop;
+        double scale = Lerp(.67, 1.17, open);
+        double squash = wave * .012 + entrance * .075;
+        double tilt = State switch
+        {
+            "thinking" => -4 + wave * 1.6,
+            "working" => wave * 3,
+            "needsyou" or "prompt" => wave * 3.4,
+            _ => wave * 1.3,
+        };
+
+        dc.DrawEllipse(Shadow, null, new Point(center.X, center.Y + 17 * scale), 23 * scale, 3 * scale);
+        dc.PushTransform(new TranslateTransform(center.X, center.Y + bob * scale));
+        dc.PushTransform(new ScaleTransform(scale, scale));
+        if (done && age < 1.35) DrawCelebration(dc, tone, age);
+
+        dc.PushTransform(new RotateTransform(tilt));
+        dc.PushTransform(new ScaleTransform(1 + squash, 1 - squash));
+        dc.DrawGeometry(BodyFill, FaceOutline, Body);
+        dc.DrawGeometry(Reflection, null, Highlight);
+        dc.PushOpacity(waiting || done ? .56 : .32);
+        dc.DrawEllipse(Blush, null, new Point(-15, 7), 3, 1.35);
+        dc.DrawEllipse(Blush, null, new Point(15, 7), 3, 1.35);
+        dc.Pop();
+
+        if (done) dc.DrawGeometry(null, FaceLine, HappyFace);
         else
         {
-            double lookX = State == "thinking" ? Math.Sin(t*1.1)*1.3 : State == "working" ? Math.Sin(t*2.7)*1.8 : Math.Sin(t*.5);
-            double lookY = State == "thinking" ? -2 : waiting ? -1 : 0;
-            double eyeHeight = waiting ? 4.3 : State == "working" ? 3 : 3.9;
-            dc.DrawEllipse(Ink("#253149"),null,new Point(16+lookX,21+lookY),2.5,eyeHeight*blink);
-            dc.DrawEllipse(Ink("#253149"),null,new Point(34+lookX,21+lookY),2.5,eyeHeight*blink);
-            if (blink > .7)
-            {
-                dc.DrawEllipse(Ink("#F9FCFF"),null,new Point(16+lookX-.5,19+lookY),.7,.9);
-                dc.DrawEllipse(Ink("#F9FCFF"),null,new Point(34+lookX-.5,19+lookY),.7,.9);
-            }
-            if (waiting) dc.DrawEllipse(Ink("#435370"),null,new Point(25,28),1.8,2);
-            else Stroke(dc,Ink("#53647F"),1,new Point(22,28),new Point(25,29),new Point(28,28));
+            double glance = Math.Sin(t * (State == "working" ? 2.6 : 1.05)) * (State == "thinking" ? 2.2 : 1.4);
+            double eyeY = State == "thinking" ? -.8 : 1.3;
+            double blink = Math.Clamp(1 - (1 - Math.Abs((t % 4.6 - 4.31) / .16)) * .94, .12, 1);
+            double eyeHeight = (waiting ? 4.3 : 3.55) * blink;
+            DrawEye(dc, -9 + glance, eyeY, eyeHeight);
+            DrawEye(dc, 9 + glance, eyeY, eyeHeight);
+            if (waiting) dc.DrawEllipse(Eye, null, new Point(0, 8), 1.8, 1.7);
+            else dc.DrawGeometry(null, FaceLine, Smile);
         }
         dc.Pop();
         dc.Pop();
 
-        if (active) DrawThought(dc, t, State == "working");
-        else if (waiting) DrawQuestion(dc,t,State == "prompt");
-        else if (done) DrawSuccess(dc,t,age,accent);
-        dc.Pop();
-        dc.Pop();
-
-        if (expansion > .01)
+        // Keep the badge legible while Buddy tilts and squashes beneath it.
+        if (State != "idle")
         {
-            dc.PushOpacity(expansion*Math.Min(1,.45+age*2));
-            string name = Agent switch { "codex" => "Codex", "claude" => "Claude",
-                "cursor" => "Cursor", "antigravity" => "Gemini", "opencode" => "OpenCode",
-                _ => "Buddy" };
-            string verb = State switch { "thinking" => "düşünüyor", "working" => "çalışıyor",
-                "needsyou" => "sana soruyor", "prompt" => "onay bekliyor",
-                "finished" => "tamamladı", _ => "hazır" };
-            Label(dc,name+" "+verb,94,23,13,Ink("#EEF3FF"),true,width-110);
-            string subtitle = State switch {
-                "thinking" => "Bir fikrim var…",
-                "working" => "İşleri yoluna koyuyorum",
-                "needsyou" => "Fikrini duymak istiyorum",
-                "prompt" => "Devam edebilir miyim?",
-                "finished" => "Hazır! Birlikte başardık.",
-                _ => "Buradayım, başlayabiliriz"
-            };
-            if (!string.IsNullOrWhiteSpace(Project))
-            {
-                double projectWidth = Math.Min(205, Math.Max(0, width-205));
-                double used = Label(dc,Project,94,44,11,Ink("#DDE7FC"),true,projectWidth);
-                Label(dc,"· " + subtitle,94+used+9,44,10.5,Ink("#9CA9C2"),false,width-110-used-9);
-            }
-            else Label(dc,subtitle,94,44,10.5,Ink("#9CA9C2"),false,width-110);
+            dc.PushTransform(new TranslateTransform(-23, -16 + wave * .85 - entrance * 3));
+            DrawBadge(dc, tone, t, age);
             dc.Pop();
         }
+        dc.Pop();
+        dc.Pop();
     }
 
-    private void DrawSky(DrawingContext dc, double width, double height, Point center, Brush accent, double t, bool active)
+    private static void DrawEye(DrawingContext dc, double x, double y, double height)
     {
-        // No inset card: depth comes from two very low-alpha washes rather than a
-        // border. A bloom gathers behind the character; a cool wash pools at the
-        // crown so the top curve catches light the way the rim hairline implies.
-        var bloom = new RadialGradientBrush(
-            Color.FromArgb(30,108,138,220),Colors.Transparent)
-        { Center = new Point(center.X/width,.55), GradientOrigin = new Point(center.X/width,.55), RadiusX = .7, RadiusY = 1.35 };
-        bloom.Freeze();
-        dc.DrawRectangle(bloom,null,new Rect(0,0,width,height));
-
-        dc.DrawRectangle(CrownBrush,null,new Rect(0,0,width,height));
-
-        // Fine stars of three sizes and a never-quite-dark twinkle; they drift a
-        // touch faster while an agent is active so the field feels alive.
-        int count = IsExpanded ? 42 : 30;
-        for (int i = 0; i < count; i++)
-        {
-            double x = (i*53.1+t*(active ? 3.1 : 1.2))%width;
-            double y = 3+(i*23.3%(height-6))+Math.Sin(t*.5+i)*.6;
-            double intensity = .32+.4*(.5+.5*Math.Sin(t*.7+i*2.1));
-            double radius = i%7 == 0 ? .95 : i%3 == 0 ? .72 : .55;
-            dc.PushOpacity(intensity);
-            var ink = i%5 == 0 ? accent : Ink("#C8D7F1");
-            dc.DrawEllipse(ink,null,new Point(x,y),radius,radius);
-            // One rare four-point glint instead of a crowd of crosses.
-            if (i%13 == 0)
-            {
-                double arm = 1.5+.5*(.5+.5*Math.Sin(t+i));
-                var pen = i%5 == 0 ? Freeze(new Pen(ink,.5)) : StarGlintPen;
-                dc.DrawLine(pen,new Point(x-arm,y),new Point(x+arm,y));
-                dc.DrawLine(pen,new Point(x,y-arm*.7),new Point(x,y+arm*.7));
-            }
-            dc.Pop();
-        }
-        // An occasional short shooting star fades fully between passes.
-        double pass = t%11;
-        if (pass < 1.1)
-        {
-            double x = width*.25+pass*width*.32, y = 8+pass*5;
-            dc.PushOpacity(Math.Sin(pass/1.1*Math.PI)*.32);
-            dc.DrawLine(Freeze(new Pen(accent,.8)),new Point(x,y),new Point(x-10,y-2));
-            dc.Pop();
-        }
+        dc.DrawEllipse(Eye, null, new Point(x, y), 2.4, height);
+        if (height > 2.6) dc.DrawEllipse(EyeLight, null, new Point(x - .5, y - 1.35), .58, .72);
     }
-    private void DrawAura(DrawingContext dc, Brush accent, double t, double age)
+
+    private void DrawBadge(DrawingContext dc, Tone tone, double t, double age)
     {
-        if (State == "working")
+        if (State == "thinking")
         {
-            // Orbiting sparks run behind the character instead of a progress bar.
+            dc.DrawGeometry(BlueBadge, tone.Ring, ThoughtBadge);
             for (int i = 0; i < 3; i++)
             {
-                double angle=t*2.6+i*Math.PI*2/3;
-                dc.PushOpacity(.45+.3*Math.Sin(angle));
-                dc.DrawEllipse(accent,null,new Point(Math.Cos(angle)*32,Math.Sin(angle)*20),1.4,1.4);
+                double lift = Math.Max(0, Math.Sin(t * 5.4 - i * 1.12));
+                dc.PushOpacity(.62 + .38 * lift);
+                dc.DrawEllipse(Cream, null, new Point(-4.4 + i * 4.4, -lift * 1.9), 1.25, 1.25);
                 dc.Pop();
             }
-        }
-        if (State is "needsyou" or "prompt")
-        {
-            double pulse=(t%2)/2;
-            dc.PushOpacity((1-pulse)*.3);
-            dc.DrawEllipse(null,new Pen(accent,1),new Point(0,0),27+pulse*6,20+pulse*4);
-            dc.Pop();
-        }
-        if (age < .8)
-        {
-            dc.PushOpacity((1-age/.8)*.2);
-            dc.DrawEllipse(null,new Pen(accent,1),new Point(0,0),25+age*16,19+age*10);
-            dc.Pop();
-        }
-    }
-    private void DrawThought(DrawingContext dc, double t, bool executing)
-    {
-        var blue=Ink("#458BFF");
-        double y=-19+Math.Sin(t*2.5)*1.2;
-        dc.DrawEllipse(blue,null,new Point(-23,y),10.5,8.5);
-        if (executing)
-        {
-            // A moving three-spoke work mark remains legible in the closed notch.
-            for (int i=0;i<3;i++)
-            {
-                double angle=t*3.2+i*Math.PI*2/3;
-                double x=-23+Math.Cos(angle)*4.5, yy=y+Math.Sin(angle)*4.5;
-                dc.DrawEllipse(Ink("#FAFCFF"),null,new Point(x,yy),1.35,1.35);
-            }
-            dc.DrawEllipse(Ink("#D9EEFF"),null,new Point(-23,y),1.2,1.2);
             return;
         }
-        dc.DrawEllipse(blue,null,new Point(-18,y+8),2.2,2.2);
-        dc.DrawEllipse(blue,null,new Point(-15,y+11),1.1,1.1);
-        for (int i=0;i<3;i++)
+
+        if (State is "needsyou" or "prompt")
         {
-            double wave=Math.Max(0,Math.Sin(t*(executing ? 6 : 4.5)-i*1.1));
-            dc.PushOpacity(.5+.5*wave);
-            dc.DrawEllipse(Ink("#FAFCFF"),null,new Point(-27+i*4,y-wave*1.7),1.2,1.2);
+            double pulse = (Math.Sin(t * 3) + 1) / 2;
+            dc.PushOpacity(.18 + .16 * (1 - pulse));
+            dc.DrawEllipse(null, tone.Ring, new Point(), 10.2 + 2.6 * pulse, 10.2 + 2.6 * pulse);
+            dc.Pop();
+        }
+
+        if (State == "working")
+        {
+            dc.DrawEllipse(BlueBadge, tone.Ring, new Point(), 8.6, 8.6);
+            dc.PushTransform(new RotateTransform(t * 230));
+            dc.DrawGeometry(null, WhiteLine, WorkArc);
+            dc.Pop();
+            dc.DrawEllipse(Cream, null, new Point(), 1, 1);
+            return;
+        }
+
+        dc.DrawEllipse(tone.Ink, null, new Point(), 8.6, 8.6);
+        Geometry mark = State switch
+        {
+            "needsyou" => Question,
+            "prompt" => Approval,
+            _ => Check,
+        };
+        dc.PushOpacity(State == "finished" ? Math.Clamp(.42 + age * 4, .42, 1) : 1);
+        dc.DrawGeometry(null, BadgeInk, mark);
+        dc.Pop();
+    }
+
+    private static void DrawCelebration(DrawingContext dc, Tone tone, double age)
+    {
+        double flight = 1 - Math.Pow(1 - age / 1.35, 2);
+        for (int i = 0; i < 6; i++)
+        {
+            double angle = i * Math.Tau / 6 + .3;
+            var point = new Point(Math.Cos(angle) * (22 + 31 * flight),
+                Math.Sin(angle) * (13 + 13 * flight) + 17 * flight * flight);
+            dc.PushOpacity(.84 * (1 - flight));
+            dc.DrawEllipse(i % 2 == 0 ? tone.Ink : Cream, null, point, 1.65, 1.05);
             dc.Pop();
         }
     }
-    private void DrawQuestion(DrawingContext dc,double t,bool approval)
+
+    private void DrawCaption(DrawingContext dc, double height, double open, Tone tone)
     {
-        double lift=Math.Max(0,Math.Sin(t*2.3))*2;
-        var fill=approval ? Ink("#DA9BFC") : Ink("#FFB876");
-        dc.DrawEllipse(fill,null,new Point(-22,-20-lift),10,9);
-        dc.DrawEllipse(fill,null,new Point(-16,-12-lift),2,2);
-        Label(dc,approval ? "!" : "?",-25.5,-28-lift,13,Ink("#362639"),true,13);
-    }
-    private void DrawSuccess(DrawingContext dc,double t,double age,Brush accent)
-    {
-        dc.DrawEllipse(accent,null,new Point(-22,-20),9,9);
-        Stroke(dc,Ink("#173F32"),1.7,new Point(-26,-20),new Point(-23,-17),new Point(-18,-23));
-        // Celebrate once per completion; then settle into the smiling done pose.
-        if (age > 3) return;
-        for (int i=0;i<12;i++)
+        double dpi = VisualTreeHelper.GetDpi(this).PixelsPerDip;
+        if (_caption is null || _caption.Dpi != dpi) _caption = BuildCaption(tone, dpi);
+        double x = Lerp(118, 110, open);
+        double y = height / 2 - 25;
+        double fade = Math.Clamp((open - .33) / .53, 0, 1);
+        dc.PushOpacity(fade);
+        dc.DrawText(_caption.Title, new Point(x, y));
+        dc.DrawEllipse(tone.Ink, null, new Point(x + 3, y + 35.5), 2.75, 2.75);
+        dc.DrawText(_caption.Detail, new Point(x + 12, y + 27));
+
+        if (!string.IsNullOrWhiteSpace(Project))
         {
-            double angle=i*Math.PI*2/12;
-            double distance=19+age*14;
-            double x=Math.Cos(angle)*distance;
-            double y=Math.Sin(angle)*distance*.65+age*age*3;
-            dc.PushOpacity(Math.Max(0,1-age/3)*.8);
-            var color=i%3==0 ? accent : i%3==1 ? Ink("#F4BDD9") : Ink("#B7B0FF");
-            dc.DrawEllipse(color,null,new Point(x,y),i%2==0 ? 1.4 : .9,1);
+            double right = ActualWidth - 35;
+            dc.DrawRoundedRectangle(IsMouseOver ? JumpHover : JumpSurface, null, new Rect(right - 12, height / 2 - 12, 24, 24), 7, 7);
+            dc.PushTransform(new TranslateTransform(right, height / 2));
+            dc.DrawGeometry(null, WhiteLine, Jump);
             dc.Pop();
         }
+        dc.Pop();
     }
-    private double Label(DrawingContext dc,string value,double x,double y,double size,Brush brush,bool bold,double maxWidth)
+
+    private Caption BuildCaption(Tone tone, double dpi)
     {
-        if (maxWidth < 1) return 0;
-        var text=new FormattedText(value,TrCulture,FlowDirection.LeftToRight,
-            bold ? SegoeSemiBold : SegoeRegular,
-            size,brush,VisualTreeHelper.GetDpi(this).PixelsPerDip)
-        { MaxTextWidth=maxWidth,MaxLineCount=1,Trimming=TextTrimming.CharacterEllipsis };
-        dc.DrawText(text,new Point(x,y));
-        return Math.Min(text.Width, maxWidth);
+        string name = Agent switch
+        {
+            "codex" => "Codex",
+            "claude" => "Claude",
+            "cursor" => "Cursor",
+            "antigravity" => "Gemini",
+            "opencode" => "OpenCode",
+            _ => "Buddy",
+        };
+        string status = State switch
+        {
+            "thinking" => $"{name} düşünüyor",
+            "working" => $"{name} çalışıyor",
+            "needsyou" => $"{name} yanıt bekliyor",
+            "prompt" => $"{name} onay bekliyor",
+            "finished" => $"{name} tamamladı",
+            _ => "Oturum bekleniyor",
+        };
+        bool hasActivity = State == "working" && !string.IsNullOrWhiteSpace(Activity);
+        string detail = hasActivity ? status + "  ·  " + Activity : status;
+        var detailText = Text(detail, DetailTypeface, 12, DetailInk, 384, dpi);
+        detailText.SetForegroundBrush(tone.Ink, 0, status.Length);
+        return new Caption(dpi,
+            Text(string.IsNullOrWhiteSpace(Project) ? name : Project, TitleTypeface, 20, TitleInk, 386, dpi),
+            detailText);
+    }
+
+    private static FormattedText Text(string value, Typeface face, double size, Brush ink, double width, double dpi) =>
+        new(value, CultureInfo.GetCultureInfo("tr-TR"), FlowDirection.LeftToRight, face, size, ink, dpi)
+        { MaxTextWidth = width, MaxLineCount = 1, Trimming = TextTrimming.CharacterEllipsis };
+
+    private static Typeface MakeTypeface(FontWeight weight) =>
+        new(new FontFamily("Segoe UI Variable Text, Segoe UI"), FontStyles.Normal, weight, FontStretches.Normal);
+
+    private static double Lerp(double a, double b, double p) => a + (b - a) * p;
+    private static Color ParseColor(string value) => (Color)ColorConverter.ConvertFromString(value);
+    private static Brush Ink(string value) => Freeze(new SolidColorBrush(ParseColor(value)));
+    private static Geometry Shape(string data) => Freeze(Geometry.Parse(data));
+    private static Pen Line(Brush ink, double width) =>
+        Freeze(new Pen(ink, width) { StartLineCap = PenLineCap.Round, EndLineCap = PenLineCap.Round, LineJoin = PenLineJoin.Round });
+    private static T Freeze<T>(T value) where T : Freezable { value.Freeze(); return value; }
+
+    private sealed record Caption(double Dpi, FormattedText Title, FormattedText Detail);
+
+    private sealed class Tone
+    {
+        public Brush Ink { get; }
+        public Pen Ring { get; }
+        public Brush Glow { get; }
+
+        public Tone(string value)
+        {
+            Color color = ParseColor(value);
+            Ink = Freeze(new SolidColorBrush(color));
+            Ring = Line(Ink, 1);
+            color.A = 38;
+            Glow = Freeze(new RadialGradientBrush(color, Colors.Transparent));
+        }
+    }
+
+    private sealed class Sky
+    {
+        private static readonly Brush Star = Ink("#BBD2FA");
+        private static readonly Brush BlueStar = Ink("#80ABF1");
+        private static readonly Pen Glint = Line(Star, .55);
+        public int Width { get; }
+        public int Height { get; }
+        public Geometry Clip { get; }
+        public DrawingGroup[] Layers { get; } = new DrawingGroup[3];
+
+        public Sky(int width, int height)
+        {
+            Width = width;
+            Height = height;
+            var clip = new StreamGeometry();
+            var radius = new Size(17, 17);
+            using (var dc = clip.Open())
+            {
+                dc.BeginFigure(new Point(0, 0), true, true);
+                dc.LineTo(new Point(width, 0), true, false);
+                dc.LineTo(new Point(width, height - 17), true, false);
+                dc.ArcTo(new Point(width - 17, height), radius, 0, false, SweepDirection.Clockwise, true, false);
+                dc.LineTo(new Point(17, height), true, false);
+                dc.ArcTo(new Point(0, height - 17), radius, 0, false, SweepDirection.Clockwise, true, false);
+            }
+            Clip = Freeze(clip);
+
+            for (int layer = 0; layer < Layers.Length; layer++)
+            {
+                var group = new DrawingGroup();
+                using (var dc = group.Open())
+                {
+                    for (int i = layer; i < 27; i += Layers.Length)
+                    {
+                        double u = (i * .61803398875 + .07) % 1;
+                        double v = (i * .41421356237 + .41) % 1;
+                        var p = new Point(3 + u * (width - 6), 3 + v * (height - 6));
+                        double size = i % 7 == 0 ? .95 : i % 3 == 0 ? .73 : .52;
+                        dc.DrawEllipse(i % 4 == 0 ? BlueStar : Star, null, p, size, size);
+                        if (i % 13 != 0) continue;
+                        dc.DrawLine(Glint, p - new Vector(1.9, 0), p + new Vector(1.9, 0));
+                        dc.DrawLine(Glint, p - new Vector(0, 1.4), p + new Vector(0, 1.4));
+                    }
+                }
+                Layers[layer] = Freeze(group);
+            }
+        }
     }
 }

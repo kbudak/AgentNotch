@@ -100,6 +100,7 @@ public sealed class PipeServer : IDisposable
     private async Task HandleConnectionAsync(NamedPipeServerStream pipe, CancellationToken ct)
     {
         HookRequest? request = null;
+        PipeRequestAdapter? adapter = null;
         var writeLock = new SemaphoreSlim(1, 1);
         try
         {
@@ -119,7 +120,12 @@ public sealed class PipeServer : IDisposable
                 return;
             }
 
-            request = new HookRequest(envelope, decision => WriteDecisionAsync(pipe, writeLock, decision));
+            adapter = new PipeRequestAdapter(pipe, writeLock);
+            request = new HookRequest(
+                envelope,
+                adapter,
+                legacyResponder: decision => adapter.WriteUncheckedAsync(decision));
+            adapter.BindTarget(request.Target);
 
             try { RequestReceived?.Invoke(request); }
             catch (Exception ex) { AppLog.Write("ipc: RequestReceived handler threw: " + ex); }
@@ -133,7 +139,7 @@ public sealed class PipeServer : IDisposable
             if (first == drain && !request.IsResolved)
             {
                 AppLog.Write($"ipc: client vanished before reply ({request.Id})");
-                return; // finally marks it abandoned
+                return; // finally closes adapter & marks it abandoned
             }
 
             // Responded: give the client a moment to read the line and hang up.
@@ -149,26 +155,97 @@ public sealed class PipeServer : IDisposable
         }
         finally
         {
+            // Serialize teardown with any in-flight write so a dying pipe can never
+            // report Accepted after the client disconnected.
+            if (adapter is not null)
+                await adapter.CloseAsync().ConfigureAwait(false);
             // No-op when already responded; otherwise tell the UI to dismiss.
             if (request is { ExpectsReply: true }) request.MarkAbandoned();
             try { pipe.Dispose(); } catch { /* already broken */ }
-            writeLock.Dispose();
         }
     }
 
-    private static async Task WriteDecisionAsync(NamedPipeServerStream pipe, SemaphoreSlim writeLock, PipeDecision decision)
+    private sealed class PipeRequestAdapter : IPermissionDecisionAdapter
     {
-        string json = JsonSerializer.Serialize(decision, Proto.Json);
-        byte[] payload = Utf8NoBom.GetBytes(json + "\n");
-        await writeLock.WaitAsync().ConfigureAwait(false);
-        try
+        private readonly NamedPipeServerStream _pipe;
+        private readonly SemaphoreSlim _writeLock;
+        private ApprovalTarget? _boundTarget;
+        private bool _closed;
+
+        public PipeRequestAdapter(NamedPipeServerStream pipe, SemaphoreSlim writeLock)
         {
-            await pipe.WriteAsync(payload).ConfigureAwait(false);
-            await pipe.FlushAsync().ConfigureAwait(false);
+            _pipe = pipe;
+            _writeLock = writeLock;
         }
-        finally
+
+        public void BindTarget(ApprovalTarget target) => _boundTarget = target;
+
+        public bool SupportsIdentityBoundDecision => _boundTarget is { IsValid: true };
+
+        public async Task CloseAsync()
         {
-            writeLock.Release();
+            await _writeLock.WaitAsync().ConfigureAwait(false);
+            try { _closed = true; }
+            finally { _writeLock.Release(); }
+        }
+
+        public async Task<DecisionResult> TryDecideAsync(
+            ApprovalTarget target,
+            DecisionBody decision,
+            CancellationToken ct = default)
+        {
+            if (_boundTarget is null || !_boundTarget.IsValid || target != _boundTarget)
+                return new DecisionResult(DecisionStatus.IdentityMismatch, target, "target-mismatch");
+
+            string json = JsonSerializer.Serialize(
+                new PipeDecision { Id = target.RequestId, Decision = decision },
+                Proto.Json);
+            byte[] payload = Utf8NoBom.GetBytes(json + "\n");
+
+            await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                if (_closed || !_pipe.IsConnected)
+                    return new DecisionResult(DecisionStatus.AlreadyClosed, target, "pipe-closed");
+
+                await _pipe.WriteAsync(payload, ct).ConfigureAwait(false);
+                await _pipe.FlushAsync(ct).ConfigureAwait(false);
+                return new DecisionResult(DecisionStatus.Accepted, target);
+            }
+            catch (Exception ex) when (ex is IOException or ObjectDisposedException)
+            {
+                _closed = true;
+                return new DecisionResult(DecisionStatus.AlreadyClosed, target, ex.Message);
+            }
+            catch (OperationCanceledException)
+            {
+                return new DecisionResult(DecisionStatus.Failed, target, "cancelled");
+            }
+            catch (Exception ex)
+            {
+                return new DecisionResult(DecisionStatus.Failed, target, ex.Message);
+            }
+            finally
+            {
+                _writeLock.Release();
+            }
+        }
+
+        public async Task WriteUncheckedAsync(PipeDecision decision)
+        {
+            string json = JsonSerializer.Serialize(decision, Proto.Json);
+            byte[] payload = Utf8NoBom.GetBytes(json + "\n");
+            await _writeLock.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                if (_closed || !_pipe.IsConnected) return;
+                await _pipe.WriteAsync(payload).ConfigureAwait(false);
+                await _pipe.FlushAsync().ConfigureAwait(false);
+            }
+            finally
+            {
+                _writeLock.Release();
+            }
         }
     }
 

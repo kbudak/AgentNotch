@@ -7,22 +7,6 @@
     <!-- DataContext: MainViewModel (inherited from OverlayWindow) -->
     <StackPanel>
 
-        <!-- Empty state -->
-        <TextBlock Text="No active agents — waiting."
-                   FontSize="11" Margin="6,4,6,4"
-                   Foreground="{DynamicResource TextTertiaryBrush}">
-            <TextBlock.Style>
-                <Style TargetType="{x:Type TextBlock}">
-                    <Setter Property="Visibility" Value="Collapsed"/>
-                    <Style.Triggers>
-                        <DataTrigger Binding="{Binding Sessions.Count, FallbackValue=0}" Value="0">
-                            <Setter Property="Visibility" Value="Visible"/>
-                        </DataTrigger>
-                    </Style.Triggers>
-                </Style>
-            </TextBlock.Style>
-        </TextBlock>
-
         <!-- Session rows -->
         <ItemsControl ItemsSource="{Binding Sessions}" Focusable="False">
             <ItemsControl.ItemTemplate>
@@ -37,7 +21,7 @@
                     <Border IsHitTestVisible="False" Margin="{DynamicResource HardShadowOffset}"
                             CornerRadius="{DynamicResource ButtonCornerRadius}"
                             Background="{DynamicResource HardShadowBrush}"/>
-                    <Border x:Name="Row" Background="{DynamicResource SessionRowBgBrush}"
+                    <Border x:Name="Row"
                             CornerRadius="{DynamicResource ButtonCornerRadius}"
                             BorderBrush="{DynamicResource RowSeparatorBrush}"
                             BorderThickness="{DynamicResource SessionRowBorderThickness}"

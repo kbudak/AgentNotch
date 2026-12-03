@@ -10,10 +10,27 @@ using AgentNotch.Protocol;
 
 namespace AgentNotch.App.ViewModels;
 
-/// <summary>One chip in the collapsed pill: how many sessions are in a state, and
-/// the state kind that colours it ("working" | "needsyou" | "finished" |
-/// "prompt"). The colour is the label — there is no wording.</summary>
-public sealed record StatusPart(string Count, string Kind);
+/// <summary>A status count shared by the compact pill and expanded header.</summary>
+public sealed record StatusPart(string Count, string Kind)
+{
+    public string Label => Kind switch
+    {
+        "prompt" => $"{Count} in queue",
+        "needsyou" => $"{Count} waiting for input",
+        "working" => $"{Count} running",
+        "finished" => $"{Count} done",
+        _ => "No sessions",
+    };
+
+    public string AtelierLabel => Kind switch
+    {
+        "prompt" => $"{Count} Queue",
+        "needsyou" => $"{Count} Needs you",
+        "working" => $"{Count} Working",
+        "finished" => $"{Count} Finished",
+        _ => "Idle",
+    };
+}
 
 /// <summary>One agent's mark on the console collapsed line. Colour is identity —
 /// which agent — never state, so this carries the agent id and nothing else.</summary>
@@ -28,6 +45,7 @@ public sealed record AgentMark(string Agent);
 public sealed class MainViewModel : INotifyPropertyChanged
 {
     private readonly List<PromptViewModel> _queue = new();
+    private readonly HashSet<ApprovalTarget> _inFlightAllowTargets = new();
     private readonly Integration.AppConfig _config = Integration.AppConfig.Load();
     private readonly DispatcherTimer _collapseTimer;
     private readonly DispatcherTimer _toastTimer;
@@ -66,8 +84,38 @@ public sealed class MainViewModel : INotifyPropertyChanged
     /// <summary>Head of the FIFO prompt queue; null when nothing is pending.</summary>
     public PromptViewModel? ActivePrompt => _queue.Count > 0 ? _queue[0] : null;
 
+    /// <summary>
+    /// What the overlay window is actually rendering right now (visibility,
+    /// transition state, and displayed card). Separate from the FIFO queue head.
+    /// </summary>
+    public PromptPresentationSnapshot PresentedPrompt { get; private set; } = PromptPresentationSnapshot.Hidden;
+
+    /// <summary>Raised whenever <see cref="PresentedPrompt"/> changes.</summary>
+    public event Action<PromptPresentationSnapshot>? PresentationChanged;
+
+    /// <summary>Optional async barrier invoked after target pinning and before sending allow to the adapter (tests).</summary>
+    internal Func<ApprovalTarget, Task>? BeforeAllowSendAsync { get; set; }
+
+    /// <summary>True while an allow decision for <paramref name="target"/> is currently awaiting the adapter.</summary>
+    public bool IsDecisionInFlight(ApprovalTarget target) => _inFlightAllowTargets.Contains(target);
+
+    /// <summary>Updates what the overlay is currently displaying on screen.</summary>
+    public void UpdatePresentation(bool isPanelVisible, bool isTransitioning, PromptViewModel? displayedPrompt)
+    {
+        var next = new PromptPresentationSnapshot(isPanelVisible, isTransitioning, displayedPrompt);
+        if (next == PresentedPrompt) return;
+        PresentedPrompt = next;
+        Raise(nameof(PresentedPrompt));
+        PresentationChanged?.Invoke(next);
+    }
+
     /// <summary>Pending prompts including the active one.</summary>
     public int QueueCount => _queue.Count;
+
+    /// <summary>Snapshot of the FIFO queue order for diagnostics and tests.</summary>
+    internal IReadOnlyList<PromptViewModel> QueuedPrompts => _queue;
+
+    internal PromptViewModel? FindPromptByTarget(ApprovalTarget target) => FindQueuedPrompt(target);
 
     /// <summary>"1 of 3" badge text (only shown when QueueCount > 1).</summary>
     public string QueueBadgeText => $"1 of {_queue.Count}";
@@ -197,7 +245,11 @@ public sealed class MainViewModel : INotifyPropertyChanged
         Usage.Clear();
         foreach (var u in usage) Usage.Add(u);
 
+        Raise(nameof(StateKind));
+        Raise(nameof(ShellState));
+        Raise(nameof(AtelierPillText));
         Raise(nameof(CollapsedParts));
+        Raise(nameof(ExpandedStatusParts));
         Raise(nameof(ToastKind));
         Raise(nameof(TightestUsage));
         Raise(nameof(AgentMarks));
@@ -221,47 +273,54 @@ public sealed class MainViewModel : INotifyPropertyChanged
     /// filled the pill with text that the colour already says.
     /// Empty when idle — the pill then shows nothing but the grey mark.
     /// </summary>
-    public IReadOnlyList<StatusPart> CollapsedParts
+    public IReadOnlyList<StatusPart> CollapsedParts => QueueCount > 0
+        ? new[] { PromptCount }
+        : BuildSessionStatusParts();
+
+    private StatusPart PromptCount => new(QueueCount.ToString(), "prompt");
+
+    /// <summary>The request queue and the session counts are separate in the open notch.</summary>
+    public IReadOnlyList<StatusPart> ExpandedStatusParts
     {
         get
         {
-            // The pill is hidden whenever a prompt is open (that expands the notch),
-            // so this only ever describes sessions.
-            if (_queue.Count > 0)
-                return new[] { new StatusPart(_queue.Count.ToString(), "prompt") };
-
-            int needs = 0, working = 0, done = 0;
-            foreach (var s in Sessions)
-            {
-                switch (s.Status)
-                {
-                    case SessionStatus.NeedsYou: needs++; break;
-                    case SessionStatus.Working: working++; break;
-                    default: done++; break;
-                }
-            }
-
-            // Most urgent first. Three bare counts fit the 248px pill easily, so
-            // unlike the old spelled-out version nothing has to be dropped.
-            var parts = new List<StatusPart>(3);
-            if (needs > 0) parts.Add(new StatusPart(needs.ToString(), "needsyou"));
-            if (working > 0) parts.Add(new StatusPart(working.ToString(), "working"));
-            if (done > 0) parts.Add(new StatusPart(done.ToString(), "finished"));
+            var parts = BuildSessionStatusParts();
+            if (QueueCount > 0) parts.Insert(0, PromptCount);
+            if (parts.Count == 0) parts.Add(new StatusPart("0", "idle"));
             return parts;
         }
+    }
+
+    private List<StatusPart> BuildSessionStatusParts()
+    {
+        int needs = 0, working = 0, done = 0;
+        foreach (var s in Sessions)
+        {
+            switch (s.Status)
+            {
+                case SessionStatus.NeedsYou: needs++; break;
+                case SessionStatus.Working: working++; break;
+                default: done++; break;
+            }
+        }
+
+        var parts = new List<StatusPart>(4);
+        if (needs > 0) parts.Add(new StatusPart(needs.ToString(), "needsyou"));
+        if (working > 0) parts.Add(new StatusPart(working.ToString(), "working"));
+        if (done > 0) parts.Add(new StatusPart(done.ToString(), "finished"));
+        return parts;
     }
 
     /// <summary>
     /// Agent whose mark the collapsed pill shows ("" when idle). Picked to match
     /// <see cref="StateKind"/>, so the pill's shape and colour always describe the
-    /// same session: an open prompt is always Claude's (only Claude Code hooks in),
-    /// otherwise the agent behind the state being reported.
+    /// same session: the agent behind an open prompt or the state being reported.
     /// </summary>
     public string LeadAgent
     {
         get
         {
-            if (_queue.Count > 0) return "claude";
+            if (ActivePrompt is { } prompt) return AgentOf(prompt);
             foreach (var s in Sessions)
                 if (s.Status == SessionStatus.NeedsYou) return s.Agent;
             foreach (var s in Sessions)
@@ -277,10 +336,17 @@ public sealed class MainViewModel : INotifyPropertyChanged
     /// <summary>The project shown beside Buddy in Minimal's expanded header.</summary>
     public string LeadProjectName => LeadSession?.ProjectName ?? "";
 
-    public AgentSession? LeadSession =>
-        Sessions.FirstOrDefault(s => s.Status == SessionStatus.NeedsYou)
-        ?? Sessions.FirstOrDefault(s => s.Status == SessionStatus.Working)
-        ?? Sessions.FirstOrDefault();
+    public AgentSession? LeadSession
+    {
+        get
+        {
+            if (ActivePrompt is { } prompt)
+                return Sessions.FirstOrDefault(s => s.SessionId == prompt.Request.SessionId);
+            return Sessions.FirstOrDefault(s => s.Status == SessionStatus.NeedsYou)
+                ?? Sessions.FirstOrDefault(s => s.Status == SessionStatus.Working)
+                ?? Sessions.FirstOrDefault();
+        }
+    }
 
     /// <summary>"idle" | "working" | "needsyou" | "prompt" | "finished" — drives the pill dot.</summary>
     public string StateKind
@@ -307,8 +373,10 @@ public sealed class MainViewModel : INotifyPropertyChanged
     {
         get
         {
+            if (ActivePrompt is { } prompt)
+                return prompt.Kind == PromptKind.Question ? "needsyou" : "prompt";
             if (StateKind == "needsyou")
-                return Sessions.Any(s => s.Status == SessionStatus.NeedsYou && s.NeedsApproval) ? "prompt" : "needsyou";
+                return LeadSession?.NeedsApproval == true ? "prompt" : "needsyou";
             if (StateKind != "working") return StateKind;
             var session = Sessions.FirstOrDefault(s => s.Status == SessionStatus.Working);
             if (session?.IsThinking == true) return "thinking";
@@ -347,6 +415,29 @@ public sealed class MainViewModel : INotifyPropertyChanged
     /// <summary>True while something is waiting on you — the only thing allowed to turn the shell amber.</summary>
     public bool BlockedOnYou => ShellState == "blocked";
 
+    /// <summary>Compact editorial label for Atelier's collapsed notch pill.</summary>
+    public string AtelierPillText
+    {
+        get
+        {
+            if (_queue.Count > 0) return $"{_queue.Count} Needs You";
+            int needs = 0, working = 0, done = 0;
+            foreach (var s in Sessions)
+            {
+                switch (s.Status)
+                {
+                    case SessionStatus.NeedsYou: needs++; break;
+                    case SessionStatus.Working: working++; break;
+                    default: done++; break;
+                }
+            }
+            if (needs > 0) return $"{needs} Needs You";
+            if (working > 0) return $"{working} Working";
+            if (done > 0) return $"{done} Finished";
+            return "AgentNotch";
+        }
+    }
+
     /// <summary>The console shell's one line: "claude needs you", "2 running · 1 done", "watching · 0 agents".</summary>
     public string Headline
     {
@@ -378,7 +469,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
         }
     }
 
-    /// <summary>Agent behind a prompt. Only Claude Code hooks in today, so that is the fallback.</summary>
+    /// <summary>Agent behind a prompt.</summary>
     private string AgentOf(PromptViewModel prompt)
     {
         try
@@ -388,6 +479,8 @@ public sealed class MainViewModel : INotifyPropertyChanged
                 foreach (var s in Sessions)
                     if (string.Equals(s.SessionId, id, StringComparison.Ordinal) && s.Agent is { Length: > 0 })
                         return s.Agent;
+            if (!string.IsNullOrEmpty(prompt.Request.Agent))
+                return prompt.Request.Agent;
         }
         catch { /* headline must never throw */ }
         return "claude";
@@ -441,6 +534,12 @@ public sealed class MainViewModel : INotifyPropertyChanged
             // helper's full timeout before falling through.
             if (request.ExpectsReply)
             {
+                if (request.IsResolved)
+                {
+                    AppLog.Write($"prompt already closed on arrival: {request.Mode} id={request.Id}");
+                    return;
+                }
+
                 var prompt = new PromptViewModel(request);
                 _queue.Add(prompt);
                 request.Abandoned += () => RunOnUi(() =>
@@ -643,13 +742,116 @@ public sealed class MainViewModel : INotifyPropertyChanged
 
     // ------------------------------------------------------------- resolution
 
-    public void AllowActive()
+    /// <summary>
+    /// Attempts to approve ONLY the exact permission request identified by
+    /// <paramref name="pinnedTarget"/>. Never falls back to the FIFO head,
+    /// selected session, or most recently arrived prompt.
+    /// </summary>
+    public async Task<DecisionResult> TryAllowTargetAsync(ApprovalTarget pinnedTarget)
     {
-        var prompt = ActivePrompt;
+        if (!pinnedTarget.IsValid)
+            return new DecisionResult(DecisionStatus.IdentityMismatch, pinnedTarget, "invalid-target");
+
+        var prompt = FindQueuedPrompt(pinnedTarget);
+        if (prompt is null)
+            return new DecisionResult(DecisionStatus.AlreadyClosed, pinnedTarget, "not-in-queue");
+
+        if (prompt.Kind != PromptKind.Permission)
+            return new DecisionResult(DecisionStatus.Unsupported, pinnedTarget, "not-permission");
+
+        if (!prompt.CanApproveByShortcut)
+            return new DecisionResult(DecisionStatus.Unsupported, pinnedTarget, "not-identity-bound");
+
+        if (!prompt.Request.IsPending)
+        {
+            if (prompt.Request.IsAbandoned && _queue.Remove(prompt))
+            {
+                AppLog.Write($"prompt already closed before allow: \"{prompt.Title}\" (queue={_queue.Count})");
+                RaiseQueueChanged();
+            }
+            return new DecisionResult(DecisionStatus.AlreadyClosed, pinnedTarget, "not-pending");
+        }
+
+        if (!_inFlightAllowTargets.Add(pinnedTarget))
+            return new DecisionResult(DecisionStatus.AlreadyClosed, pinnedTarget, "already-in-flight");
+
+        try
+        {
+            if (BeforeAllowSendAsync is { } beforeSend)
+            {
+                await beforeSend(pinnedTarget);
+                if (!ReferenceEquals(FindQueuedPrompt(pinnedTarget), prompt) || !prompt.Request.IsPending)
+                    return new DecisionResult(DecisionStatus.AlreadyClosed, pinnedTarget, "closed-before-send");
+            }
+
+            var result = await prompt.Request.TryRespondAsync(
+                pinnedTarget,
+                new DecisionBody { Behavior = "allow" });
+
+            ApplyAllowResult(prompt, pinnedTarget, result);
+            return result;
+        }
+        finally
+        {
+            _inFlightAllowTargets.Remove(pinnedTarget);
+        }
+    }
+
+    private void ApplyAllowResult(PromptViewModel prompt, ApprovalTarget pinnedTarget, DecisionResult result)
+    {
+        RunOnUi(() =>
+        {
+            bool stillQueued = _queue.Contains(prompt);
+            bool supersededByOtherCard = PresentedPrompt.DisplayedPrompt is { } displayed
+                                         && displayed.Target != pinnedTarget;
+
+            if (result.IsAccepted)
+            {
+                if (!stillQueued || prompt.Request.IsAbandoned)
+                    return;
+
+                _queue.Remove(prompt);
+                AppLog.Write($"prompt resolved (allow): \"{prompt.Title}\" (queue={_queue.Count})");
+                RaiseQueueChanged();
+
+                if (!supersededByOtherCard)
+                    ShowToast("Allowed", "ok");
+                return;
+            }
+
+            if (result.Status == DecisionStatus.AlreadyClosed && stillQueued)
+            {
+                _queue.Remove(prompt);
+                AppLog.Write($"prompt closed during allow: \"{prompt.Title}\" (queue={_queue.Count})");
+                RaiseQueueChanged();
+            }
+        });
+    }
+
+    private PromptViewModel? FindQueuedPrompt(ApprovalTarget target)
+    {
+        foreach (var prompt in _queue)
+            if (prompt.Target == target)
+                return prompt;
+        return null;
+    }
+
+    /// <summary>Approves a specific card clicked in the UI (pinned to that card's identity).</summary>
+    public void AllowPrompt(PromptViewModel? prompt)
+    {
         if (prompt is null || prompt.Kind != PromptKind.Permission) return;
+        if (prompt.CanApproveByShortcut)
+        {
+            _ = TryAllowTargetAsync(prompt.Target);
+            return;
+        }
+        // Demo mode requests have no backing IPC adapter.
+        if (!_queue.Contains(prompt) || !prompt.Request.IsPending) return;
         Resolve(prompt, new DecisionBody { Behavior = "allow" }, "allow");
         ShowToast("Allowed", "ok");
     }
+
+    public void AllowActive() => AllowPrompt(ActivePrompt);
 
     public void DenyActive()
     {
@@ -721,6 +923,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
     private void RaiseShellChanged()
     {
         Raise(nameof(CollapsedParts));
+        Raise(nameof(ExpandedStatusParts));
         Raise(nameof(StateKind));
         Raise(nameof(BuddyState));
         Raise(nameof(LeadAgent));
@@ -729,6 +932,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
         Raise(nameof(ShellState));
         Raise(nameof(BlockedOnYou));
         Raise(nameof(Headline));
+        Raise(nameof(AtelierPillText));
         Raise(nameof(AgentMarks));
     }
 

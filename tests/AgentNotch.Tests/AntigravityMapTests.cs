@@ -534,4 +534,175 @@ public sealed class AntigravityMapTests
             try { Directory.Delete(tempBrainDir, recursive: true); } catch { }
         }
     }
+
+    [Fact]
+    public void TranscriptEndingInGenericToolResult_StillExtractsProjectModelTokensStartAndActivity()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), "ag-transcript-test-" + Guid.NewGuid().ToString("N"));
+        var repoDir = Path.Combine(tempRoot, "AgentNotch");
+        var srcDir = Path.Combine(repoDir, "src", "UI");
+        Directory.CreateDirectory(Path.Combine(repoDir, ".git"));
+        Directory.CreateDirectory(srcDir);
+        var targetFile = Path.Combine(srcDir, "HotkeyManager.cs");
+        File.WriteAllText(targetFile, "// test");
+        var transcriptPath = Path.Combine(tempRoot, "transcript.jsonl");
+
+        try
+        {
+            var line0 = JsonSerializer.Serialize(new
+            {
+                step_index = 0,
+                source = "USER_EXPLICIT",
+                type = "USER_INPUT",
+                status = "DONE",
+                created_at = "2026-12-03T21:00:00Z",
+                content = "Fix hotkey\n<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from None to Gemini 4 Neon (High). No need to comment.\n</USER_SETTINGS_CHANGE>",
+            });
+            var line1 = JsonSerializer.Serialize(new
+            {
+                step_index = 1,
+                source = "MODEL",
+                type = "PLANNER_RESPONSE",
+                status = "DONE",
+                created_at = "2026-12-03T21:00:05Z",
+                model = "gemini-4-neon-high",
+                input_tokens = 20000,
+                cache_read_tokens = 5000,
+                output_tokens = 250,
+                tool_calls = new object[]
+                {
+                    new { name = "update_focus", args = new { focus = "\"Inspecting hotkeys\"" } },
+                    new { name = "read_file", args = new { Path = JsonSerializer.Serialize(targetFile) } },
+                },
+            });
+            var line2 = JsonSerializer.Serialize(new
+            {
+                step_index = 2,
+                source = "MODEL",
+                type = "GENERIC",
+                status = "DONE",
+                created_at = "2026-12-03T21:01:00Z",
+                content = "Showing lines 1-10",
+            });
+            var line3 = JsonSerializer.Serialize(new
+            {
+                step_index = 3,
+                source = "MODEL",
+                type = "PLANNER_RESPONSE",
+                status = "DONE",
+                created_at = "2026-12-03T21:02:00Z",
+                model = "gemini-4-neon-high",
+                input_tokens = 3000,
+                cache_read_tokens = 20000,
+                output_tokens = 150,
+                tool_calls = new object[]
+                {
+                    new { name = "run_command", args = new { CommandLine = "\"dotnet test AgentNotch.sln\"" } },
+                },
+            });
+            var line4 = JsonSerializer.Serialize(new
+            {
+                step_index = 4,
+                source = "MODEL",
+                type = "GENERIC",
+                status = "DONE",
+                created_at = "2026-12-03T21:02:10Z",
+                content = "Running tests...",
+            });
+
+            File.WriteAllLines(transcriptPath, new[] { line0, line1, line2, line3, line4 });
+
+            var info = AntigravityClient.ParseTranscriptTail(transcriptPath);
+
+            Assert.Equal(SessionStatus.Working, info.Status);
+            Assert.Equal("Gemini 4 Neon", info.Model);
+            Assert.Equal(repoDir, info.Cwd);
+            Assert.Equal("run_command", info.Tool);
+            Assert.Equal("Running dotnet test AgentNotch.sln", info.Target);
+            Assert.Equal("Running dotnet test AgentNotch.sln", info.Message);
+            Assert.Equal(20000 + 250 + 3000 + 150, info.TokensSpent);
+            Assert.Equal(new DateTime(2026, 12, 3, 21, 0, 0, DateTimeKind.Utc), info.StartedUtc);
+            Assert.Equal(new DateTime(2026, 12, 3, 21, 2, 10, DateTimeKind.Utc), info.TimestampUtc);
+        }
+        finally
+        {
+            try { Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void ParseModelConfigs_ExtractsFallbackQuotaInfo_WhenQuotaSummaryUnavailable()
+    {
+        using var client = new AntigravityClient();
+        var configJson = Json(new
+        {
+            clientModelConfigs = new object[]
+            {
+                new
+                {
+                    label = "Gemini 4 Neon (High)",
+                    modelId = "gemini-4-neon-high",
+                    quotaInfo = new
+                    {
+                        remainingFraction = 0.72,
+                        resetTime = "2026-12-04T04:00:00Z",
+                    },
+                },
+                new
+                {
+                    label = "Claude Sonnet 4",
+                    modelId = "claude-sonnet-4",
+                    quotaInfo = new
+                    {
+                        remainingFraction = 0.40,
+                        resetTime = "2026-12-04T05:00:00Z",
+                    },
+                },
+            },
+        });
+
+        client.ParseModelConfigs(configJson);
+
+        var geminiUsage = client.GetUsageForModel("Gemini 4 Neon");
+        var g = Assert.Single(geminiUsage);
+        Assert.Equal(28, g.UsedPct);
+
+        var claudeUsage = client.GetUsageForModel("Claude Sonnet 4");
+        var c = Assert.Single(claudeUsage);
+        Assert.Equal(60, c.UsedPct);
+    }
+
+    [Fact]
+    public void ParseQuotas_HandlesRemainingFractionAndOmittedZeroFraction()
+    {
+        using var client = new AntigravityClient();
+        var quotaJson = Json(new
+        {
+            response = new
+            {
+                groups = new object[]
+                {
+                    new
+                    {
+                        displayName = "Gemini",
+                        buckets = new object[]
+                        {
+                            new { window = "5h", remainingFraction = 0.8, resetTime = "2026-12-04T04:00:00Z" },
+                            // Proto3 omits 0.0 float -> 100% used when resetTime is present.
+                            new { window = "weekly", resetTime = "2026-12-10T00:00:00Z" },
+                        },
+                    },
+                },
+            },
+        });
+
+        client.ParseQuotas(quotaJson);
+
+        var usage = client.GetUsageForModel("Gemini 4 Neon");
+        Assert.Equal(2, usage.Count);
+        Assert.Equal("5h", usage[0].Label);
+        Assert.Equal(20, usage[0].UsedPct);
+        Assert.Equal("7d", usage[1].Label);
+        Assert.Equal(100, usage[1].UsedPct);
+    }
 }

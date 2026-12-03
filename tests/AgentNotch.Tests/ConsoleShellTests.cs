@@ -124,7 +124,7 @@ public class ConsoleShellTests
         var pick = new ThemeVisibilityConverter();
         foreach (var theme in ThemeManager.All)
         {
-            var shown = new[] { ThemeManager.Island, ThemeManager.Console }
+            var shown = new[] { ThemeManager.Island, ThemeManager.Console, ThemeManager.Atelier }
                 .Count(t => (Visibility)pick.Convert(theme, typeof(Visibility), t, CultureInfo.InvariantCulture)
                             == Visibility.Visible);
             Assert.Equal(1, shown);
