@@ -64,10 +64,17 @@
     <ui:AtelierStatusLabelConverter x:Key="AtelierStatusLabel"/>
     <ui:AtelierStatusPillBgConverter x:Key="AtelierStatusPillBg"/>
     <ui:AtelierStatusPillFgConverter x:Key="AtelierStatusPillFg"/>
-    <ui:AtelierPrimaryUsageConverter x:Key="AtelierPrimaryUsage"/>
     <ui:AtelierUsageLabelConverter x:Key="AtelierUsageLabel"/>
     <ui:AtelierProgressWidthConverter x:Key="AtelierProgressWidth"/>
     <ui:AtelierUsageBarBrushConverter x:Key="AtelierUsageBarBrush"/>
+
+    <Style x:Key="AntigravityQuotaUnavailableStyle" TargetType="{x:Type TextBlock}">
+        <Setter Property="Text" Value="Quota unavailable"/>
+        <Setter Property="ToolTip" Value="View model quotas in Antigravity Settings."/>
+        <Setter Property="FontSize" Value="10"/>
+        <Setter Property="Foreground" Value="{DynamicResource TextTertiaryBrush}"/>
+        <Setter Property="Visibility" Value="{Binding AntigravityQuotaUnavailable, Converter={StaticResource BoolToVis}}"/>
+    </Style>
 
     <!-- Chip on a session row: which agent, and which app it runs in. -->
     <Style x:Key="RowChipStyle" TargetType="{x:Type Border}">

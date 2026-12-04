@@ -10,6 +10,7 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using AgentNotch.App.Diagnostics;
 using AgentNotch.App.Usage;
+using Microsoft.Data.Sqlite;
 
 namespace AgentNotch.App.Sessions;
 
@@ -31,6 +32,7 @@ public sealed class AntigravityClient : IDisposable
     private const string ConfigPath =
         "/exa.language_server_pb.LanguageServerService/GetCascadeModelConfigData";
     private const string CsrfHeader = "x-codeium-csrf-token";
+    private const string AltCsrfHeader = "x-antigravity-csrf-token";
 
     /// <summary>How much of each Antigravity log we read from the end looking for the token.</summary>
     private const int LogTailBytes = 512 * 1024;
@@ -44,8 +46,17 @@ public sealed class AntigravityClient : IDisposable
     /// <summary>How long a discovered (token, ports) endpoint is trusted before re-discovery.</summary>
     private static readonly TimeSpan ServerTtl = TimeSpan.FromSeconds(60);
 
+    /// <summary>Short retry delay while Antigravity is still booting its language_server.</summary>
+    private static readonly TimeSpan StartupRpcRetryDelay = TimeSpan.FromSeconds(5);
+
+    /// <summary>Steady-state retry delay when RPC remains unreachable.</summary>
+    private static readonly TimeSpan SteadyRpcRetryDelay = TimeSpan.FromSeconds(30);
+
     /// <summary>How long quotas and model configs are cached before re-fetching.</summary>
     private static readonly TimeSpan QuotaRefreshInterval = TimeSpan.FromSeconds(15);
+
+    /// <summary>Retry interval when quotas have not been populated yet.</summary>
+    private static readonly TimeSpan QuotaEmptyRetryInterval = TimeSpan.FromSeconds(3);
 
     /// <summary>Non-working trajectories idle longer than this are leftovers — drop them.</summary>
     private static readonly TimeSpan TaskKeep = TimeSpan.FromMinutes(10);
@@ -76,6 +87,8 @@ public sealed class AntigravityClient : IDisposable
     private (string Token, string Source, int Port, bool UseHttps)? _activeEndpoint;
     private DateTime _serverCheckedUtc = DateTime.MinValue;
     private DateTime _lastAttemptUtc = DateTime.MinValue;
+    private DateTime _nextRpcProbeUtc;
+    private int _consecutiveRpcFailures;
     private DateTime _quotasLastFetchedUtc = DateTime.MinValue;
     private volatile IReadOnlyList<UsageWindow> _geminiUsage = Array.Empty<UsageWindow>();
     private volatile IReadOnlyList<UsageWindow> _claudeGptUsage = Array.Empty<UsageWindow>();
@@ -86,7 +99,7 @@ public sealed class AntigravityClient : IDisposable
     private string? _lastBrainDiagLog;
 
     /// <summary>Latest Gemini usage windows for use across providers (e.g. OpenCode with Gemini).</summary>
-    public static IReadOnlyList<UsageWindow> LatestGeminiUsage => SharedGeminiUsage;
+    public static IReadOnlyList<UsageWindow> LatestGeminiUsage => ClaudeUsageClient.RollOver(SharedGeminiUsage, DateTime.UtcNow);
     private bool _refreshing;
     private volatile bool _disposed;
 
@@ -130,6 +143,20 @@ public sealed class AntigravityClient : IDisposable
     {
         try
         {
+            if (!IsAntigravityRunning())
+            {
+                ClearSessions();
+                _nextRpcProbeUtc = DateTime.MinValue;
+                _consecutiveRpcFailures = 0;
+                return;
+            }
+
+            if (DateTime.UtcNow < _nextRpcProbeUtc)
+            {
+                PublishLocalSessions();
+                return;
+            }
+
             bool rpcConnected = false;
 
             // Fast path: reuse last verified (token, port, scheme) without probing other ports/tokens.
@@ -139,6 +166,7 @@ public sealed class AntigravityClient : IDisposable
                 if (fastResp is { } okResp && IsValidTrajectoriesResponse(okResp))
                 {
                     rpcConnected = true;
+                    _consecutiveRpcFailures = 0;
                     await RefreshQuotasAndConfigsAsync(active.Port, active.Token, active.UseHttps).ConfigureAwait(false);
                     var tasks = MapTrajectories(okResp, DateTime.UtcNow);
                     if (tasks.Count > 0)
@@ -175,6 +203,7 @@ public sealed class AntigravityClient : IDisposable
                         if (hit is { } ok)
                         {
                             rpcConnected = true;
+                            _consecutiveRpcFailures = 0;
                             _activeEndpoint = (primary.Token, primary.Source, port, ok.UseHttps);
                             await RefreshQuotasAndConfigsAsync(port, primary.Token, ok.UseHttps).ConfigureAwait(false);
                             var tasks = MapTrajectories(ok.Response, DateTime.UtcNow);
@@ -206,6 +235,7 @@ public sealed class AntigravityClient : IDisposable
                                 if (resp is { } okResp && IsValidTrajectoriesResponse(okResp))
                                 {
                                     rpcConnected = true;
+                                    _consecutiveRpcFailures = 0;
                                     _activeEndpoint = (cand.Token, cand.Source, port, useHttps);
                                     await RefreshQuotasAndConfigsAsync(port, cand.Token, useHttps).ConfigureAwait(false);
                                     var tasks = MapTrajectories(okResp, DateTime.UtcNow);
@@ -237,6 +267,9 @@ public sealed class AntigravityClient : IDisposable
 
             if (!rpcConnected)
             {
+                _consecutiveRpcFailures++;
+                var retryDelay = _consecutiveRpcFailures <= 3 ? StartupRpcRetryDelay : SteadyRpcRetryDelay;
+                _nextRpcProbeUtc = DateTime.UtcNow + retryDelay;
                 lock (_gate)
                 {
                     _server = null;
@@ -245,30 +278,7 @@ public sealed class AntigravityClient : IDisposable
                 }
             }
 
-            // Fallback: if RPC returned empty or was unreachable, scan recent local brain transcripts.
-            if (IsAntigravityRunning())
-            {
-                var fallbackTasks = CollectFromBrainDir(DateTime.UtcNow);
-                if (fallbackTasks.Count > 0)
-                {
-                    var first = fallbackTasks[0];
-                    LogBrainDiagOnce($"antigravity: brain fallback tasks={fallbackTasks.Count} first=[proj={first.ProjectName} model={first.Model} tokens={first.TokensSpent} usage={first.Usage.Count}]");
-                    _latest = fallbackTasks;
-                    Refreshed?.Invoke();
-                    return;
-                }
-            }
-
-            // Antigravity closed or idle with no tasks.
-            var wasNotEmpty = _latest.Count > 0;
-            _latest = Array.Empty<AgentSession>();
-            if (wasNotEmpty) Refreshed?.Invoke();
-            lock (_gate)
-            {
-                _server = null;
-                _serverCheckedUtc = DateTime.MinValue;
-                _activeEndpoint = null;
-            }
+            PublishLocalSessions();
         }
         catch (Exception ex)
         {
@@ -278,6 +288,26 @@ public sealed class AntigravityClient : IDisposable
         {
             lock (_gate) { _refreshing = false; }
         }
+    }
+
+    private void PublishLocalSessions()
+    {
+        var tasks = CollectFromBrainDir(DateTime.UtcNow);
+        bool changed = tasks.Count > 0 || _latest.Count > 0;
+        _latest = tasks;
+        if (tasks.FirstOrDefault() is { } first)
+            LogBrainDiagOnce($"antigravity: local sessions={tasks.Count} first=[proj={first.ProjectName} model={first.Model} tokens={first.TokensSpent} usage={first.Usage.Count}]");
+        if (changed) Refreshed?.Invoke();
+    }
+
+    private void ClearSessions()
+    {
+        bool wasNotEmpty = _latest.Count > 0;
+        _latest = Array.Empty<AgentSession>();
+        _server = null;
+        _serverCheckedUtc = DateTime.MinValue;
+        _activeEndpoint = null;
+        if (wasNotEmpty) Refreshed?.Invoke();
     }
 
     private void LogRpcDiagOnce(string message)
@@ -381,6 +411,7 @@ public sealed class AntigravityClient : IDisposable
                 VersionPolicy = HttpVersionPolicy.RequestVersionOrLower,
             };
             request.Headers.TryAddWithoutValidation(CsrfHeader, token);
+            request.Headers.TryAddWithoutValidation(AltCsrfHeader, token);
             request.Headers.TryAddWithoutValidation("Connect-Protocol-Version", "1");
 
             using var response = await client.SendAsync(request).ConfigureAwait(false);
@@ -406,16 +437,21 @@ public sealed class AntigravityClient : IDisposable
 
     private async Task RefreshQuotasAndConfigsAsync(int port, string token, bool useHttps)
     {
-        if (DateTime.UtcNow - _quotasLastFetchedUtc < QuotaRefreshInterval) return;
+        var minGap = (_geminiUsage.Count == 0 && _claudeGptUsage.Count == 0)
+            ? QuotaEmptyRetryInterval
+            : QuotaRefreshInterval;
+        if (DateTime.UtcNow - _quotasLastFetchedUtc < minGap) return;
         _quotasLastFetchedUtc = DateTime.UtcNow;
 
         try
         {
-            var quotaDoc = await CallRpcAsync(port, token, QuotaPath, useHttps).ConfigureAwait(false);
-            if (quotaDoc is { } qRoot) ParseQuotas(qRoot);
-
-            var configDoc = await CallRpcAsync(port, token, ConfigPath, useHttps).ConfigureAwait(false);
-            if (configDoc is { } cRoot) ParseModelConfigs(cRoot);
+            var quotaTask = CallRpcAsync(port, token, QuotaPath, useHttps);
+            var configTask = CallRpcAsync(port, token, ConfigPath, useHttps);
+            // Parse named account windows (5h / 7d) first so per-model fallback estimates never clobber them.
+            var quotaDoc = await quotaTask.ConfigureAwait(false);
+            bool gotQuotas = quotaDoc is { } qRoot && ParseQuotas(qRoot);
+            var configDoc = await configTask.ConfigureAwait(false);
+            if (configDoc is { } cRoot) ParseModelConfigs(cRoot, allowQuotaFallback: !gotQuotas);
         }
         catch (Exception ex)
         {
@@ -423,7 +459,7 @@ public sealed class AntigravityClient : IDisposable
         }
     }
 
-    internal void ParseQuotas(JsonElement root)
+    internal bool ParseQuotas(JsonElement root)
     {
         try
         {
@@ -435,7 +471,7 @@ public sealed class AntigravityClient : IDisposable
             else if (root.TryGetProperty("groups", out var g2))
                 groupsElem = g2;
 
-            if (groupsElem.ValueKind != JsonValueKind.Array) return;
+            if (groupsElem.ValueKind != JsonValueKind.Array) return false;
 
             var gemini = new List<UsageWindow>(2);
             var claudeGpt = new List<UsageWindow>(2);
@@ -450,6 +486,9 @@ public sealed class AntigravityClient : IDisposable
                 foreach (var b in buckets.EnumerateArray())
                 {
                     var window = FirstString(b, "window", "windowName", "period") ?? "";
+                    var windowHint = string.IsNullOrWhiteSpace(window)
+                        ? FirstString(b, "bucketId", "displayName") ?? ""
+                        : window;
                     DateTime? resetUtc = null;
                     if (FirstString(b, "resetTime", "resetsAt") is { } rtStr &&
                         DateTimeOffset.TryParse(rtStr, CultureInfo.InvariantCulture,
@@ -461,7 +500,7 @@ public sealed class AntigravityClient : IDisposable
                     double? usedPct = ExtractUsedPercent(b, resetUtc.HasValue);
                     if (usedPct is null) continue;
 
-                    string label = NormalizeQuotaWindowLabel(window, resetUtc);
+                    string label = NormalizeQuotaWindowLabel(windowHint);
 
                     if (name.Contains("Argon", StringComparison.OrdinalIgnoreCase))
                     {
@@ -481,25 +520,31 @@ public sealed class AntigravityClient : IDisposable
                 }
             }
 
+            bool updated = false;
             if (gemini.Count > 0)
             {
                 gemini.Sort((a, b) => string.CompareOrdinal(a.Label, b.Label));
                 _geminiUsage = gemini;
                 SharedGeminiUsage = gemini;
+                updated = true;
             }
             if (claudeGpt.Count > 0)
             {
                 claudeGpt.Sort((a, b) => string.CompareOrdinal(a.Label, b.Label));
                 _claudeGptUsage = claudeGpt;
+                updated = true;
             }
             if (argon.Count > 0)
             {
                 _argonUsage = argon;
+                updated = true;
             }
+            return updated;
         }
         catch (Exception ex)
         {
             AppLog.Write("antigravity: parse quotas failed: " + ex.Message);
+            return false;
         }
     }
 
@@ -517,19 +562,18 @@ public sealed class AntigravityClient : IDisposable
         return hasResetTime ? 100 : null;
     }
 
-    private static string NormalizeQuotaWindowLabel(string window, DateTime? resetUtc)
+    private static string NormalizeQuotaWindowLabel(string window)
     {
         var w = window.Trim().ToLowerInvariant();
-        if (w is "5h" or "five_hour" or "5_hour" or "5hr" or "short") return "5h";
-        if (w is "weekly" or "7d" or "seven_day" or "7_day" or "week") return "7d";
+        if (w is "5h" or "five_hour" or "5_hour" or "5hr" or "short"
+            || w.Contains("5h") || w.Contains("five hour") || w.Contains("5-hour") || w.Contains("five_hour"))
+            return "5h";
+        if (w is "weekly" or "7d" or "seven_day" or "7_day" or "week"
+            || w.Contains("weekly") || w.Contains("7d") || w.Contains("seven_day"))
+            return "7d";
         if (w.Length > 0) return window;
-        if (resetUtc is { } rt)
-        {
-            var remaining = rt - DateTime.UtcNow;
-            if (remaining.TotalHours is > 0 and <= 6.5) return "5h";
-            if (remaining.TotalHours > 24) return "7d";
-        }
-        return "5h";
+        // The time until a reset does not identify the length of the window.
+        return "Quota";
     }
 
     private static void UpsertWindow(List<UsageWindow> list, UsageWindow candidate)
@@ -545,7 +589,7 @@ public sealed class AntigravityClient : IDisposable
         list.Add(candidate);
     }
 
-    internal void ParseModelConfigs(JsonElement root)
+    internal void ParseModelConfigs(JsonElement root, bool allowQuotaFallback = true)
     {
         try
         {
@@ -572,7 +616,7 @@ public sealed class AntigravityClient : IDisposable
                     }
 
                     // Fallback quota extraction when RetrieveUserQuotaSummary is empty or unavailable.
-                    if (item.TryGetProperty("quotaInfo", out var qi) && qi.ValueKind == JsonValueKind.Object)
+                    if (allowQuotaFallback && item.TryGetProperty("quotaInfo", out var qi) && qi.ValueKind == JsonValueKind.Object)
                     {
                         DateTime? resetUtc = null;
                         if (FirstString(qi, "resetTime", "resetsAt") is { } rtStr &&
@@ -584,7 +628,7 @@ public sealed class AntigravityClient : IDisposable
                         if (ExtractUsedPercent(qi, resetUtc.HasValue) is { } usedPct)
                         {
                             var family = (label ?? modelId ?? placeholder ?? "");
-                            var winLabel = NormalizeQuotaWindowLabel(FirstString(qi, "window") ?? "", resetUtc);
+                            var winLabel = NormalizeQuotaWindowLabel(FirstString(qi, "window") ?? "");
                             if (family.Contains("Argon", StringComparison.OrdinalIgnoreCase))
                                 UpsertWindow(fallbackArgon, new UsageWindow("Argon", usedPct, resetUtc));
                             else if (family.Contains("Claude", StringComparison.OrdinalIgnoreCase)
@@ -607,20 +651,23 @@ public sealed class AntigravityClient : IDisposable
 
             if (map.Count > 0) _modelLabels = map;
 
-            if (_geminiUsage.Count == 0 && fallbackGemini.Count > 0)
+            if (allowQuotaFallback)
             {
-                fallbackGemini.Sort((a, b) => string.CompareOrdinal(a.Label, b.Label));
-                _geminiUsage = fallbackGemini;
-                SharedGeminiUsage = fallbackGemini;
-            }
-            if (_claudeGptUsage.Count == 0 && fallbackClaudeGpt.Count > 0)
-            {
-                fallbackClaudeGpt.Sort((a, b) => string.CompareOrdinal(a.Label, b.Label));
-                _claudeGptUsage = fallbackClaudeGpt;
-            }
-            if (_argonUsage.Count == 0 && fallbackArgon.Count > 0)
-            {
-                _argonUsage = fallbackArgon;
+                if (fallbackGemini.Count > 0 && _geminiUsage.Count == 0)
+                {
+                    fallbackGemini.Sort((a, b) => string.CompareOrdinal(a.Label, b.Label));
+                    _geminiUsage = fallbackGemini;
+                    SharedGeminiUsage = fallbackGemini;
+                }
+                if (fallbackClaudeGpt.Count > 0 && _claudeGptUsage.Count == 0)
+                {
+                    fallbackClaudeGpt.Sort((a, b) => string.CompareOrdinal(a.Label, b.Label));
+                    _claudeGptUsage = fallbackClaudeGpt;
+                }
+                if (fallbackArgon.Count > 0 && _argonUsage.Count == 0)
+                {
+                    _argonUsage = fallbackArgon;
+                }
             }
         }
         catch (Exception ex)
@@ -641,7 +688,7 @@ public sealed class AntigravityClient : IDisposable
     {
         var m = (model ?? "").ToLowerInvariant();
         if (m.Contains("claude") || m.Contains("gpt") || m.Contains("3p"))
-            return _claudeGptUsage.Count > 0 ? _claudeGptUsage : _geminiUsage;
+            return _claudeGptUsage;
         if (m.Contains("argon"))
         {
             var list = new List<UsageWindow>();
@@ -654,13 +701,101 @@ public sealed class AntigravityClient : IDisposable
         return _geminiUsage;
     }
 
-    // ---------- discovery (process + token + ports) ----------
+    // ---------- discovery (daemon metadata + process + token + ports) ----------
+
+    private static readonly string DaemonDir = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+        ".gemini", "antigravity", "daemon");
+
+    internal sealed record DaemonEndpoint(int Pid, int HttpPort, int HttpsPort, string CsrfToken, string Source);
+
+    /// <summary>
+    /// Reads live Antigravity language_server daemon descriptors (<c>hub_*.json</c> and <c>ls_*.json</c>)
+    /// written under <c>~/.gemini/antigravity/daemon/</c>. Stale files whose pid is no longer alive are ignored.
+    /// </summary>
+    internal static List<DaemonEndpoint> ReadDaemonEndpoints(
+        string daemonDir,
+        Func<int, bool> isPidAlive,
+        IReadOnlySet<int>? preferredPids = null)
+    {
+        var results = new List<(DaemonEndpoint Endpoint, bool Preferred, bool IsHub, DateTime MtimeUtc)>();
+        if (!Directory.Exists(daemonDir)) return new List<DaemonEndpoint>();
+
+        try
+        {
+            foreach (var file in Directory.EnumerateFiles(daemonDir, "*.json", SearchOption.TopDirectoryOnly))
+            {
+                var name = Path.GetFileName(file);
+                bool isHub = name.StartsWith("hub_", StringComparison.OrdinalIgnoreCase);
+                bool isLs = name.StartsWith("ls_", StringComparison.OrdinalIgnoreCase);
+                if (!isHub && !isLs) continue;
+
+                try
+                {
+                    var mtimeUtc = File.GetLastWriteTimeUtc(file);
+                    using var doc = JsonDocument.Parse(File.ReadAllText(file));
+                    var root = doc.RootElement;
+                    if (root.ValueKind != JsonValueKind.Object) continue;
+
+                    int pid = root.TryGetProperty("pid", out var pidProp) && pidProp.TryGetInt32(out var p) ? p : 0;
+                    if (pid <= 0 || !isPidAlive(pid)) continue;
+
+                    string? token = FirstString(root, "csrfToken", "csrf_token");
+                    if (string.IsNullOrEmpty(token)) continue;
+
+                    int httpPort = root.TryGetProperty("httpPort", out var hp) && hp.TryGetInt32(out var h) && h > 0 ? h : 0;
+                    int httpsPort = root.TryGetProperty("httpsPort", out var hsp) && hsp.TryGetInt32(out var hs) && hs > 0 ? hs : 0;
+                    if (httpPort == 0 && httpsPort == 0) continue;
+
+                    bool preferred = preferredPids is not null && preferredPids.Contains(pid);
+                    results.Add((new DaemonEndpoint(pid, httpPort, httpsPort, token, $"daemon({name})"), preferred, isHub, mtimeUtc));
+                }
+                catch { /* skip corrupt or half-written descriptor */ }
+            }
+        }
+        catch { }
+
+        return results
+            .OrderByDescending(x => x.Preferred)
+            .ThenByDescending(x => x.IsHub)
+            .ThenByDescending(x => x.MtimeUtc)
+            .Select(x => x.Endpoint)
+            .ToList();
+    }
 
     private static (List<(string Token, string Source)> Tokens, int[] Ports)? DiscoverServer()
     {
         try
         {
             var pids = FindLanguageServerPids();
+            var pidSet = pids.Count > 0 ? new HashSet<int>(pids) : null;
+
+            // Primary path (Antigravity 2.0+): daemon/hub_*.json and ls_*.json carry the live pid,
+            // exact httpPort/httpsPort, and current CSRF token directly.
+            var daemons = ReadDaemonEndpoints(DaemonDir, Interop.ProcessTree.IsAlive, pidSet);
+            if (daemons.Count > 0)
+            {
+                var primary = daemons[0];
+                var tokens = new List<(string Token, string Source)>(6);
+                var seenTokens = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var d in daemons)
+                {
+                    if (seenTokens.Add(d.CsrfToken))
+                        tokens.Add((d.CsrfToken, d.Source));
+                }
+
+                var ports = new List<int>(4);
+                void AddPort(int port) { if (port > 0 && !ports.Contains(port)) ports.Add(port); }
+                AddPort(primary.HttpPort);
+                AddPort(primary.HttpsPort);
+                foreach (var p in ListeningLoopbackPorts(primary.Pid))
+                    AddPort(p);
+
+                if (tokens.Count > 0 && ports.Count > 0)
+                    return (tokens, ports.ToArray());
+            }
+
+            // Legacy fallback: process cmdline + startup logs + listening loopback ports.
             if (pids.Count == 0) return null;
             foreach (var pid in pids)
             {
@@ -1588,6 +1723,7 @@ public sealed class AntigravityClient : IDisposable
 
         try
         {
+            using var summaries = OpenConversationSummaries(Path.Combine(BrainDir, "..", "conversation_summaries.db"));
             var dirs = Directory.GetDirectories(BrainDir);
             foreach (var dir in dirs)
             {
@@ -1607,8 +1743,18 @@ public sealed class AntigravityClient : IDisposable
                 var updatedAtUtc = info.TimestampUtc ?? mtimeUtc;
                 if (status != SessionStatus.Working && nowUtc - updatedAtUtc > TaskKeep) continue;
 
-                var cwd = info.Cwd ?? "";
+                var cwd = ReadWorkspace(summaries, id) ?? info.Cwd ?? "";
+                var projectName = !string.IsNullOrWhiteSpace(cwd)
+                    ? ProjectNameOf(cwd)
+                    : ReadProjectLabel(summaries, id) ?? "Antigravity";
                 string model = ResolveModelLabel(info.Model, modelLabels) ?? "Gemini";
+                var tool = status == SessionStatus.Working || status == SessionStatus.NeedsYou ? info.Tool : null;
+                var target = status == SessionStatus.Working || status == SessionStatus.NeedsYou ? info.Target : null;
+
+                var usage = usageSelector?.Invoke(model);
+                var rolledUsage = usage is { Count: > 0 }
+                    ? ClaudeUsageClient.RollOver(usage, nowUtc)
+                    : Array.Empty<UsageWindow>();
 
                 tasks.Add(new AgentSession
                 {
@@ -1616,16 +1762,19 @@ public sealed class AntigravityClient : IDisposable
                     Agent = "antigravity",
                     Host = "antigravity",
                     Model = model,
-                    Usage = usageSelector?.Invoke(model) ?? Array.Empty<UsageWindow>(),
+                    Usage = rolledUsage,
                     HostLabel = "Antigravity",
                     Cwd = cwd,
-                    ProjectName = ProjectNameOf(cwd),
+                    ProjectName = projectName,
                     Entrypoint = "",
                     StartedUtc = info.StartedUtc ?? updatedAtUtc,
                     Pid = 0,
                     Status = status,
-                    CurrentTool = status == SessionStatus.Working || status == SessionStatus.NeedsYou ? info.Tool : null,
-                    CurrentTarget = status == SessionStatus.Working || status == SessionStatus.NeedsYou ? info.Target : null,
+                    IsThinking = status == SessionStatus.Working && string.IsNullOrEmpty(tool),
+                    NeedsApproval = status == SessionStatus.NeedsYou
+                        && !string.Equals(tool, "ask_question", StringComparison.OrdinalIgnoreCase),
+                    CurrentTool = tool,
+                    CurrentTarget = target,
                     LastMessage = info.Message ?? (status == SessionStatus.Working ? "Working…" : "Task complete"),
                     TokensSpent = info.TokensSpent,
                     LastActivityUtc = updatedAtUtc,
@@ -1638,6 +1787,85 @@ public sealed class AntigravityClient : IDisposable
         }
 
         return tasks.OrderByDescending(t => t.LastActivityUtc).Take(MaxTasks).ToList();
+    }
+
+    internal static SqliteConnection? OpenConversationSummaries(string path)
+    {
+        if (!File.Exists(path)) return null;
+        var connection = new SqliteConnection(new SqliteConnectionStringBuilder
+        {
+            DataSource = path,
+            Mode = SqliteOpenMode.ReadOnly,
+            Pooling = false,
+            DefaultTimeout = 1,
+        }.ToString());
+        try
+        {
+            connection.Open();
+            return connection;
+        }
+        catch (SqliteException)
+        {
+            connection.Dispose();
+            return null;
+        }
+    }
+
+    internal static string? ReadWorkspace(SqliteConnection? connection, string? conversationId)
+    {
+        if (connection is null || string.IsNullOrEmpty(conversationId)) return null;
+        try
+        {
+            using var command = connection.CreateCommand();
+            command.CommandText = "SELECT workspace_uris FROM conversation_summaries WHERE conversation_id = $id";
+            command.Parameters.AddWithValue("$id", conversationId);
+            if (command.ExecuteScalar() is not string uris || string.IsNullOrWhiteSpace(uris)) return null;
+            using var document = JsonDocument.Parse(uris);
+            if (document.RootElement.ValueKind != JsonValueKind.Array) return null;
+            foreach (var item in document.RootElement.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.String) continue;
+                string? value = item.GetString();
+                if (string.IsNullOrWhiteSpace(value)) continue;
+                if (Uri.TryCreate(value, UriKind.Absolute, out var uri) && !uri.IsFile) continue;
+                string path = NormalizePathUri(value);
+                if (Path.IsPathFullyQualified(path)) return path;
+            }
+        }
+        catch (Exception ex) when (ex is SqliteException or JsonException)
+        {
+            // Older builds or an index being migrated can still use the transcript's path.
+        }
+        return null;
+    }
+
+    internal static string? ReadProjectLabel(SqliteConnection? connection, string? conversationId)
+    {
+        if (connection is null || string.IsNullOrEmpty(conversationId)) return null;
+        try
+        {
+            using var command = connection.CreateCommand();
+            command.CommandText =
+                "SELECT project, workspace FROM conversations_fts WHERE conversation_id = $id AND (project <> '' OR workspace <> '') LIMIT 1";
+            command.Parameters.AddWithValue("$id", conversationId);
+            using var reader = command.ExecuteReader();
+            if (reader.Read())
+            {
+                var project = reader.IsDBNull(0) ? null : reader.GetString(0)?.Trim();
+                if (!string.IsNullOrEmpty(project)) return project;
+                var workspace = reader.IsDBNull(1) ? null : reader.GetString(1)?.Trim();
+                if (!string.IsNullOrEmpty(workspace))
+                {
+                    try { return Uri.UnescapeDataString(workspace); }
+                    catch { return workspace; }
+                }
+            }
+        }
+        catch (SqliteException)
+        {
+            // conversations_fts may not exist in older or unit-test DBs.
+        }
+        return null;
     }
 
     private static string? ResolveModelLabel(string? rawModel, IReadOnlyDictionary<string, string>? modelLabels)
@@ -1697,6 +1925,7 @@ public sealed class AntigravityClient : IDisposable
         try
         {
             if (FirstContainer(response, 0) is not { } container) return tasks;
+            using var summaries = OpenConversationSummaries(Path.Combine(BrainDir, "..", "conversation_summaries.db"));
 
             foreach (var (mapKey, t) in EnumerateItems(container))
             {
@@ -1730,20 +1959,39 @@ public sealed class AntigravityClient : IDisposable
                 var transcript = transcriptConvId is not null ? InspectTranscript(transcriptConvId) : default;
 
                 SessionStatus? mapped = null;
-                if (transcript.Status is { } tsStatus)
+                bool rpcNeedsYou = NeedsYouStatus.IsMatch(rawStatus);
+                if (rpcNeedsYou)
+                {
+                    mapped = SessionStatus.NeedsYou;
+                }
+                else if (transcript.Status == SessionStatus.NeedsYou)
+                {
+                    mapped = SessionStatus.NeedsYou;
+                }
+                else if (rpcWorking && transcript.Status == SessionStatus.Finished
+                         && transcript.TimestampUtc is { } tsUtc && rpcUpdatedAtUtc > tsUtc.AddSeconds(1))
+                {
+                    mapped = SessionStatus.Working;
+                }
+                else if (transcript.Status is { } tsStatus)
                 {
                     mapped = tsStatus;
                 }
-                else if (NeedsYouStatus.IsMatch(rawStatus)) mapped = SessionStatus.NeedsYou;
                 else if (rpcWorking) mapped = SessionStatus.Working;
                 else if (FinishedStatus.IsMatch(rawStatus))
                     mapped = SessionStatus.Finished;
                 if (mapped is not { } status) continue;
 
-                var updatedAtUtc = transcript.TimestampUtc ?? rpcUpdatedAtUtc;
+                var updatedAtUtc = transcript.TimestampUtc is { } tt && tt > rpcUpdatedAtUtc ? tt : rpcUpdatedAtUtc;
                 if (status != SessionStatus.Working && nowUtc - updatedAtUtc > TaskKeep) continue;
 
-                var cwd = ExtractCwd(t) ?? transcript.Cwd;
+                var cwd = ExtractCwd(t) ?? ReadWorkspace(summaries, mapKey)
+                    ?? (convId != mapKey ? ReadWorkspace(summaries, convId) : null) ?? transcript.Cwd;
+                var projectName = !string.IsNullOrWhiteSpace(cwd)
+                    ? ProjectNameOf(cwd)
+                    : ReadProjectLabel(summaries, mapKey)
+                      ?? (convId != mapKey ? ReadProjectLabel(summaries, convId) : null)
+                      ?? "Antigravity";
                 var id = FirstIdString(t) ?? convId ??
                          (cwd ?? "agent") + ":" + ToEpochMs(updatedAtUtc).ToString(CultureInfo.InvariantCulture);
 
@@ -1761,20 +2009,28 @@ public sealed class AntigravityClient : IDisposable
                     : FirstString(t, "model", "modelId");
                 string model = ResolveModelLabel(rawModel, modelLabels) ?? "Gemini";
 
+                var usage = usageSelector?.Invoke(model);
+                var rolledUsage = usage is { Count: > 0 }
+                    ? ClaudeUsageClient.RollOver(usage, nowUtc)
+                    : Array.Empty<UsageWindow>();
+
                 tasks.Add(new AgentSession
                 {
                     SessionId = "antigravity:" + id,
                     Agent = "antigravity",
                     Host = "antigravity",
                     Model = model,
-                    Usage = usageSelector?.Invoke(model) ?? Array.Empty<UsageWindow>(),
+                    Usage = rolledUsage,
                     HostLabel = "Antigravity",
                     Cwd = cwd ?? "",
-                    ProjectName = ProjectNameOf(cwd),
+                    ProjectName = projectName,
                     Entrypoint = "",
                     StartedUtc = CoerceTimestamp(FirstTruthy(t, CreatedKeys), transcript.StartedUtc ?? updatedAtUtc),
                     Pid = 0,
                     Status = status,
+                    IsThinking = status == SessionStatus.Working && string.IsNullOrEmpty(tool),
+                    NeedsApproval = status == SessionStatus.NeedsYou
+                        && (rpcNeedsYou || !string.Equals(tool, "ask_question", StringComparison.OrdinalIgnoreCase)),
                     CurrentTool = tool,
                     CurrentTarget = target,
                     LastMessage = message,
@@ -1787,7 +2043,17 @@ public sealed class AntigravityClient : IDisposable
         {
             AppLog.Write("antigravity: map failed: " + ex.Message);
         }
-        return tasks.Count <= MaxTasks ? tasks : tasks.GetRange(0, MaxTasks);
+        static int StatusRank(SessionStatus s) => s switch
+        {
+            SessionStatus.NeedsYou => 0,
+            SessionStatus.Working => 1,
+            _ => 2,
+        };
+        return tasks
+            .OrderBy(t => StatusRank(t.Status))
+            .ThenByDescending(t => t.LastActivityUtc)
+            .Take(MaxTasks)
+            .ToList();
     }
 
     private static bool TranscriptMatchesTime(string conversationId, DateTime rpcUpdatedAtUtc, DateTime nowUtc)
@@ -1865,24 +2131,45 @@ public sealed class AntigravityClient : IDisposable
         }
 
         if (t.TryGetProperty("trajectoryMetadata", out var meta) &&
-            meta.ValueKind == JsonValueKind.Object &&
-            meta.TryGetProperty("workspaceUris", out var uris) &&
-            uris.ValueKind == JsonValueKind.Array)
+            meta.ValueKind == JsonValueKind.Object)
         {
-            foreach (var u in uris.EnumerateArray())
-                if (u.ValueKind == JsonValueKind.String && u.GetString() is { Length: > 0 } s)
-                    return NormalizePathUri(s);
+            if (meta.TryGetProperty("workspaces", out var metaWorkspaces) &&
+                metaWorkspaces.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var ws in metaWorkspaces.EnumerateArray())
+                    if (ws.ValueKind == JsonValueKind.Object && FirstString(ws, WorkspaceUriKeys) is { } uri)
+                        return NormalizePathUri(uri);
+            }
+
+            if (meta.TryGetProperty("workspaceUris", out var uris) &&
+                uris.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var u in uris.EnumerateArray())
+                    if (u.ValueKind == JsonValueKind.String && u.GetString() is { Length: > 0 } s)
+                        return NormalizePathUri(s);
+            }
         }
 
         return null;
     }
 
-    /// <summary>"file:///c:/Users/..." → "c:\Users\..."; non-URI values pass through.</summary>
-    private static string NormalizePathUri(string value)
+    /// <summary>"file:///c:/Users/..." or "file:///c%3A/Users/..." → "c:\Users\..."; non-URI values pass through.</summary>
+    internal static string NormalizePathUri(string value)
     {
         if (value.StartsWith("file:", StringComparison.OrdinalIgnoreCase))
         {
-            try { return new Uri(value).LocalPath.Replace('/', '\\'); }
+            try
+            {
+                if (Uri.TryCreate(value, UriKind.Absolute, out var uri) && uri.IsFile)
+                {
+                    // Antigravity's Electron build percent-encodes the Windows drive colon (file:///c%3A/...),
+                    // which Uri.LocalPath decodes with a leading slash ("\c:\...").
+                    string path = uri.LocalPath;
+                    if (path.Length >= 4 && (path[0] is '/' or '\\') && char.IsAsciiLetter(path[1]) && path[2] == ':')
+                        path = path[1..];
+                    return path.Replace('/', '\\');
+                }
+            }
             catch { /* malformed — fall through */ }
         }
         return value;

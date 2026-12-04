@@ -1,5 +1,6 @@
 using System.Text.Json;
 using AgentNotch.App.Sessions;
+using Microsoft.Data.Sqlite;
 using Xunit;
 
 namespace AgentNotch.Tests;
@@ -704,5 +705,161 @@ public sealed class AntigravityMapTests
         Assert.Equal(20, usage[0].UsedPct);
         Assert.Equal("7d", usage[1].Label);
         Assert.Equal(100, usage[1].UsedPct);
+        Assert.Empty(client.GetUsageForModel("Claude Sonnet 4"));
+    }
+
+    [Fact]
+    public void DesktopWorkspaceComesFromTheMatchingConversation()
+    {
+        var directory = Directory.CreateTempSubdirectory("AgentNotch-Antigravity-");
+        try
+        {
+            string path = Path.Combine(directory.FullName, "conversation_summaries.db");
+            using (var writer = new SqliteConnection(new SqliteConnectionStringBuilder
+            {
+                DataSource = path,
+                Pooling = false,
+            }.ToString()))
+            {
+                writer.Open();
+                using var command = writer.CreateCommand();
+                command.CommandText = """
+                    CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, workspace_uris TEXT);
+                    INSERT INTO conversation_summaries VALUES
+                        ('other', '["file:///C:/projects/Other"]'),
+                        ('active', '["https://example.com/", "file:///c%3A/projects/Bookly%20App"]');
+                    """;
+                command.ExecuteNonQuery();
+            }
+            using var reader = AntigravityClient.OpenConversationSummaries(path);
+            Assert.NotNull(reader);
+            Assert.Equal(@"c:\projects\Bookly App", AntigravityClient.ReadWorkspace(reader, "active"), ignoreCase: true);
+            Assert.Null(AntigravityClient.ReadWorkspace(reader, "missing"));
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
+    public void ReadDaemonEndpoints_PrefersLiveHubOverStaleAndLsDescriptors()
+    {
+        var dir = Directory.CreateTempSubdirectory("AgentNotch-Daemon-");
+        try
+        {
+            File.WriteAllText(Path.Combine(dir.FullName, "hub_50000.json"),
+                JsonSerializer.Serialize(new { pid = 1111, httpPort = 50000, httpsPort = 49999, csrfToken = "dead-token" }));
+            File.WriteAllText(Path.Combine(dir.FullName, "ls_old.json"),
+                JsonSerializer.Serialize(new { pid = 2222, httpPort = 51000, httpsPort = 50999, csrfToken = "ls-token" }));
+            File.WriteAllText(Path.Combine(dir.FullName, "hub_61858.json"),
+                JsonSerializer.Serialize(new { pid = 7664, httpPort = 61858, httpsPort = 61857, csrfToken = "live-hub-token" }));
+            File.WriteAllText(Path.Combine(dir.FullName, "other.json"),
+                JsonSerializer.Serialize(new { pid = 7664, httpPort = 1234, csrfToken = "ignored" }));
+
+            var endpoints = AntigravityClient.ReadDaemonEndpoints(
+                dir.FullName,
+                pid => pid is 2222 or 7664,
+                preferredPids: new HashSet<int> { 7664 });
+
+            Assert.Equal(2, endpoints.Count);
+            Assert.Equal(7664, endpoints[0].Pid);
+            Assert.Equal(61858, endpoints[0].HttpPort);
+            Assert.Equal(61857, endpoints[0].HttpsPort);
+            Assert.Equal("live-hub-token", endpoints[0].CsrfToken);
+            Assert.Equal("daemon(hub_61858.json)", endpoints[0].Source);
+            Assert.Equal(2222, endpoints[1].Pid);
+        }
+        finally
+        {
+            dir.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
+    public void PercentEncodedMetadataWorkspaceUri_NormalizesWithoutLeadingSlash()
+    {
+        var response = Json(new
+        {
+            trajectorySummaries = new Dictionary<string, object>
+            {
+                ["conv-1"] = new
+                {
+                    status = "CASCADE_RUN_STATUS_RUNNING",
+                    trajectoryMetadata = new
+                    {
+                        workspaceUris = new[] { "file:///c%3A/Users/kaan_/Desktop/Projects/Language%20App" },
+                    },
+                },
+            },
+        });
+
+        var s = Assert.Single(AntigravityClient.MapTrajectories(response, Now));
+        Assert.Equal(@"c:\Users\kaan_\Desktop\Projects\Language App", s.Cwd);
+        Assert.Equal("Language App", s.ProjectName);
+    }
+
+    [Fact]
+    public void LiveQuotaSummary_IsNotClobberedByModelConfigFallback()
+    {
+        using var client = new AntigravityClient();
+        var future5h = DateTime.UtcNow.AddHours(4).ToString("O");
+        var future7d = DateTime.UtcNow.AddDays(4).ToString("O");
+
+        var quotaJson = Json(new
+        {
+            response = new
+            {
+                groups = new object[]
+                {
+                    new
+                    {
+                        displayName = "Gemini Models",
+                        buckets = new object[]
+                        {
+                            new { bucketId = "gemini-weekly", window = "weekly", remainingFraction = 0.71, resetTime = future7d },
+                            new { bucketId = "gemini-5h", window = "5h", remainingFraction = 0.95, resetTime = future5h },
+                        },
+                    },
+                    new
+                    {
+                        displayName = "Claude and GPT models",
+                        buckets = new object[]
+                        {
+                            new { bucketId = "3p-weekly", window = "weekly", remainingFraction = 1.0 },
+                            new { bucketId = "3p-5h", window = "5h", remainingFraction = 1.0 },
+                        },
+                    },
+                },
+            },
+        });
+
+        var configJson = Json(new
+        {
+            clientModelConfigs = new object[]
+            {
+                new
+                {
+                    label = "Gemini 4 Neon (High)",
+                    modelId = "gemini-4-neon-high",
+                    quotaInfo = new { remainingFraction = 0.93, resetTime = future5h },
+                },
+            },
+        });
+
+        Assert.True(client.ParseQuotas(quotaJson));
+        client.ParseModelConfigs(configJson, allowQuotaFallback: false);
+
+        var geminiUsage = client.GetUsageForModel("Gemini 4 Neon");
+        Assert.Equal(2, geminiUsage.Count);
+        Assert.Equal("5h", geminiUsage[0].Label);
+        Assert.Equal(5, geminiUsage[0].UsedPct);
+        Assert.Equal("7d", geminiUsage[1].Label);
+        Assert.Equal(29, geminiUsage[1].UsedPct);
+
+        var claudeUsage = client.GetUsageForModel("Claude Opus 5.5");
+        Assert.Equal(2, claudeUsage.Count);
+        Assert.Equal(0, claudeUsage[0].UsedPct);
+        Assert.Equal(0, claudeUsage[1].UsedPct);
     }
 }

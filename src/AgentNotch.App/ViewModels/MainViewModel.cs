@@ -138,7 +138,13 @@ public sealed class MainViewModel : INotifyPropertyChanged
     public bool ShowUsage
     {
         get => _config.ShowUsage;
-        set { _config.ShowUsage = value; _config.Save(); Raise(nameof(ShowUsage)); }
+        set
+        {
+            _config.ShowUsage = value;
+            _config.Save();
+            Raise(nameof(ShowUsage));
+            Raise(nameof(LeadUsageText));
+        }
     }
 
     /// <summary>Notch position along the top edge: "left" | "center" | "right".</summary>
@@ -335,6 +341,19 @@ public sealed class MainViewModel : INotifyPropertyChanged
 
     /// <summary>The project shown beside Buddy in Minimal's expanded header.</summary>
     public string LeadProjectName => LeadSession?.ProjectName ?? "";
+
+    public string LeadUsageText
+    {
+        get
+        {
+            if (!ShowUsage || Sessions.Count != 1 || LeadSession is not { } session) return "";
+            if (session.AntigravityQuotaUnavailable) return "Quota unavailable";
+            return string.Join("   ·   ", session.Usage.Select(w =>
+                string.IsNullOrEmpty(w.ResetText)
+                    ? $"{w.Label} {w.PercentText}"
+                    : $"{w.Label} {w.PercentText}  {w.ResetText}"));
+        }
+    }
 
     public AgentSession? LeadSession
     {
@@ -702,9 +721,9 @@ public sealed class MainViewModel : INotifyPropertyChanged
     /// chip is clock-driven, so it is folded in at minute resolution.
     /// </summary>
     private static string RowKey(AgentSession s, DateTime now) => string.Join('',
-        s.SessionId, s.Agent, (int)s.Status, s.ProjectName, s.Model, s.HostLabel,
+        s.SessionId, s.Agent, (int)s.Status, s.ProjectName, s.Cwd, s.Model, s.HostLabel,
         s.CurrentTool, s.CurrentTarget, s.LastMessage, s.TokensSpent, s.IsThinking, s.NeedsApproval,
-        s.Usage is { Count: > 0 } u ? string.Join(',', u.Select(w => $"{w.Label}:{w.UsedPct}")) : "",
+        s.Usage is { Count: > 0 } u ? string.Join(',', u.Select(w => $"{w.Label}:{w.UsedPct}:{w.ResetsAtUtc?.Ticks}")) : "",
         (long)(now - s.StartedUtc).TotalMinutes);
 
     // ---------------------------------------------------------------- hover
@@ -928,6 +947,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
         Raise(nameof(BuddyState));
         Raise(nameof(LeadAgent));
         Raise(nameof(LeadProjectName));
+        Raise(nameof(LeadUsageText));
         Raise(nameof(LeadSession));
         Raise(nameof(ShellState));
         Raise(nameof(BlockedOnYou));

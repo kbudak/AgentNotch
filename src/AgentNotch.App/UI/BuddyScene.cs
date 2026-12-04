@@ -24,6 +24,7 @@ public sealed class BuddyScene : FrameworkElement
     public static readonly DependencyProperty AgentProperty = CaptionProperty(nameof(Agent));
     public static readonly DependencyProperty ProjectProperty = CaptionProperty(nameof(Project));
     public static readonly DependencyProperty ActivityProperty = CaptionProperty(nameof(Activity));
+    public static readonly DependencyProperty UsageProperty = CaptionProperty(nameof(Usage));
     public static readonly DependencyProperty IsExpandedProperty = DependencyProperty.Register(
         nameof(IsExpanded), typeof(bool), typeof(BuddyScene),
         new PropertyMetadata(false, OnExpansionChanged));
@@ -35,6 +36,7 @@ public sealed class BuddyScene : FrameworkElement
     public string Agent { get => (string)GetValue(AgentProperty); set => SetValue(AgentProperty, value); }
     public string Project { get => (string)GetValue(ProjectProperty); set => SetValue(ProjectProperty, value); }
     public string Activity { get => (string)GetValue(ActivityProperty); set => SetValue(ActivityProperty, value); }
+    public string Usage { get => (string)GetValue(UsageProperty); set => SetValue(UsageProperty, value); }
     public bool IsExpanded { get => (bool)GetValue(IsExpandedProperty); set => SetValue(IsExpandedProperty, value); }
 
     private static DependencyProperty CaptionProperty(string name) => DependencyProperty.Register(
@@ -392,12 +394,13 @@ public sealed class BuddyScene : FrameworkElement
         double dpi = VisualTreeHelper.GetDpi(this).PixelsPerDip;
         if (_caption is null || _caption.Dpi != dpi) _caption = BuildCaption(tone, dpi);
         double x = Lerp(118, 110, open);
-        double y = height / 2 - 25;
+        double y = height / 2 - (_caption.Usage is null ? 25 : 33);
         double fade = Math.Clamp((open - .33) / .53, 0, 1);
         dc.PushOpacity(fade);
         dc.DrawText(_caption.Title, new Point(x, y));
         dc.DrawEllipse(tone.Ink, null, new Point(x + 3, y + 35.5), 2.75, 2.75);
         dc.DrawText(_caption.Detail, new Point(x + 12, y + 27));
+        if (_caption.Usage is { } usage) dc.DrawText(usage, new Point(x, y + 48));
 
         if (!string.IsNullOrWhiteSpace(Project))
         {
@@ -436,7 +439,8 @@ public sealed class BuddyScene : FrameworkElement
         detailText.SetForegroundBrush(tone.Ink, 0, status.Length);
         return new Caption(dpi,
             Text(string.IsNullOrWhiteSpace(Project) ? name : Project, TitleTypeface, 20, TitleInk, 386, dpi),
-            detailText);
+            detailText,
+            string.IsNullOrWhiteSpace(Usage) ? null : Text(Usage, DetailTypeface, 11, DetailInk, 386, dpi));
     }
 
     private static FormattedText Text(string value, Typeface face, double size, Brush ink, double width, double dpi) =>
@@ -454,7 +458,7 @@ public sealed class BuddyScene : FrameworkElement
         Freeze(new Pen(ink, width) { StartLineCap = PenLineCap.Round, EndLineCap = PenLineCap.Round, LineJoin = PenLineJoin.Round });
     private static T Freeze<T>(T value) where T : Freezable { value.Freeze(); return value; }
 
-    private sealed record Caption(double Dpi, FormattedText Title, FormattedText Detail);
+    private sealed record Caption(double Dpi, FormattedText Title, FormattedText Detail, FormattedText? Usage);
 
     private sealed class Tone
     {

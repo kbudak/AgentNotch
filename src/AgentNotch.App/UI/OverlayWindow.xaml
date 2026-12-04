@@ -377,6 +377,7 @@
                                State="{Binding BuddyState}" Agent="{Binding LeadAgent}"
                                Project="{Binding LeadProjectName}"
                                Activity="{Binding LeadSession, Converter={StaticResource SessionSubtitle}}"
+                               Usage="{Binding LeadUsageText}"
                                MouseLeftButtonDown="OnBuddyClick"
                                IsExpanded="{Binding IsExpanded}"
                                Visibility="{Binding Theme, Converter={StaticResource ThemeVisibility}, ConverterParameter=minimal}">

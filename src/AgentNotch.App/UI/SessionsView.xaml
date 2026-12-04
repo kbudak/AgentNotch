@@ -120,6 +120,7 @@
                             <!-- Title + subtitle -->
                             <StackPanel Grid.Column="1" VerticalAlignment="Center">
                                 <TextBlock Text="{Binding Converter={StaticResource SessionTitle}}"
+                                           ToolTip="{Binding Cwd}"
                                            FontSize="13" FontWeight="{DynamicResource TitleFontWeight}"
                                            Foreground="{DynamicResource TextPrimaryBrush}"
                                            TextTrimming="CharacterEllipsis"/>
@@ -207,9 +208,9 @@
                                                Foreground="{DynamicResource TextTertiaryBrush}"
                                                VerticalAlignment="Center"/>
                                 </StackPanel>
-                                <ItemsControl ItemsSource="{Binding Usage}" Focusable="False"
-                                              HorizontalAlignment="Right" Margin="0,2,0,0"
-                                              Visibility="{Binding Path=DataContext.ShowUsage, RelativeSource={RelativeSource AncestorType=ui:SessionsView}, Converter={StaticResource BoolToVis}}">
+                                <Grid HorizontalAlignment="Right" Margin="0,2,0,0"
+                                      Visibility="{Binding DataContext.ShowUsage, RelativeSource={RelativeSource AncestorType=ui:SessionsView}, Converter={StaticResource BoolToVis}}">
+                                <ItemsControl ItemsSource="{Binding Usage}" Focusable="False">
                                     <ItemsControl.ItemsPanel>
                                         <ItemsPanelTemplate><StackPanel Orientation="Horizontal"/></ItemsPanelTemplate>
                                     </ItemsControl.ItemsPanel>
@@ -240,6 +241,8 @@
                                         </DataTemplate>
                                     </ItemsControl.ItemTemplate>
                                 </ItemsControl>
+                                <TextBlock Style="{StaticResource AntigravityQuotaUnavailableStyle}"/>
+                                </Grid>
                             </StackPanel>
 
                             <!-- Jump glyph (revealed on hover) -->

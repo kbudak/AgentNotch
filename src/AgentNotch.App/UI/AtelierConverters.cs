@@ -79,16 +79,6 @@ public sealed class AtelierStatusPillFgConverter : IValueConverter
         => Binding.DoNothing;
 }
 
-/// <summary>AgentSession → its primary usage window (first window), or null if none.</summary>
-public sealed class AtelierPrimaryUsageConverter : IValueConverter
-{
-    public object? Convert(object? value, Type targetType, object? parameter, CultureInfo culture)
-        => value is AgentSession { Usage.Count: > 0 } s ? s.Usage[0] : null;
-
-    public object ConvertBack(object? value, Type targetType, object? parameter, CultureInfo culture)
-        => Binding.DoNothing;
-}
-
 /// <summary>UsageWindow → compact label + percent ("5h 20%", "Auto 12%", "ctx 24%").</summary>
 public sealed class AtelierUsageLabelConverter : IValueConverter
 {

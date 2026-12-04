@@ -44,6 +44,8 @@ public sealed class AgentSession
     /// </summary>
     public IReadOnlyList<UsageWindow> Usage { get; set; } = Array.Empty<UsageWindow>();
 
+    public bool AntigravityQuotaUnavailable => Agent == "antigravity" && Usage.Count == 0;
+
     /// <summary>
     /// Where the session actually runs, spelled for humans: "Cursor", "VS Code",
     /// "Antigravity", "Windows Terminal", "PowerShell", "Claude"… Shown as a chip

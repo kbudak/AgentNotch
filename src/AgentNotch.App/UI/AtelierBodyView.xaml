@@ -635,6 +635,7 @@
 
                                             <!-- Project name -->
                                             <TextBlock Grid.Column="1" Text="{Binding Converter={StaticResource SessionTitle}}"
+                                                       ToolTip="{Binding Cwd}"
                                                        FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center"
                                                        Margin="2,0,6,0" TextTrimming="CharacterEllipsis"
                                                        Foreground="{DynamicResource TextPrimaryBrush}"/>
@@ -684,18 +685,25 @@
                                             <!-- Usage + thin 4px progress bar -->
                                             <StackPanel Grid.Column="6" Width="70" Margin="4,0,6,0" VerticalAlignment="Center"
                                                         Visibility="{Binding DataContext.ShowUsage, RelativeSource={RelativeSource AncestorType=UserControl}, Converter={StaticResource BoolToVis}}">
-                                                <StackPanel DataContext="{Binding Converter={StaticResource AtelierPrimaryUsage}}"
-                                                            Visibility="{Binding Converter={StaticResource NullToVisibility}}">
-                                                    <TextBlock Text="{Binding Converter={StaticResource AtelierUsageLabel}}"
-                                                               FontSize="10" FontWeight="SemiBold"
-                                                               FontFamily="{DynamicResource MonoFontFamily}"
-                                                               Foreground="{DynamicResource TextPrimaryBrush}"/>
-                                                    <Border Height="4" Margin="0,3,0,0" CornerRadius="2" Background="#FFE6E0D5">
-                                                        <Border HorizontalAlignment="Left" Height="4" CornerRadius="2"
-                                                                Width="{Binding Converter={StaticResource AtelierProgressWidth}, ConverterParameter=70}"
-                                                                Background="{Binding Converter={StaticResource AtelierUsageBarBrush}}"/>
-                                                    </Border>
-                                                </StackPanel>
+                                                <ItemsControl ItemsSource="{Binding Usage}" Focusable="False">
+                                                    <ItemsControl.ItemTemplate>
+                                                        <DataTemplate>
+                                                            <StackPanel Margin="0,1">
+                                                                <TextBlock Text="{Binding Converter={StaticResource AtelierUsageLabel}}"
+                                                                           ToolTip="{Binding ResetText}"
+                                                                           FontSize="10" FontWeight="SemiBold"
+                                                                           FontFamily="{DynamicResource MonoFontFamily}"
+                                                                           Foreground="{DynamicResource TextPrimaryBrush}"/>
+                                                                <Border Height="4" Margin="0,3,0,0" CornerRadius="2" Background="#FFE6E0D5">
+                                                                    <Border HorizontalAlignment="Left" Height="4" CornerRadius="2"
+                                                                            Width="{Binding Converter={StaticResource AtelierProgressWidth}, ConverterParameter=70}"
+                                                                            Background="{Binding Converter={StaticResource AtelierUsageBarBrush}}"/>
+                                                                </Border>
+                                                            </StackPanel>
+                                                        </DataTemplate>
+                                                    </ItemsControl.ItemTemplate>
+                                                </ItemsControl>
+                                                <TextBlock Style="{StaticResource AntigravityQuotaUnavailableStyle}" TextWrapping="Wrap"/>
                                             </StackPanel>
 
                                             <!-- Right chevron -->
