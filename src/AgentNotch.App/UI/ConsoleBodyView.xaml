@@ -240,10 +240,11 @@
             <ItemsControl ItemsSource="{Binding Sessions}" Focusable="False">
                 <ItemsControl.ItemTemplate>
                     <DataTemplate>
-                        <Border x:Name="Row" Height="34" Cursor="Hand"
+                        <Border x:Name="Row" MinHeight="34" Cursor="Hand"
                                 Background="{Binding Converter={StaticResource SessionRowBg}}"
                                 MouseLeftButtonDown="OnSessionRowClick">
-                            <Grid Margin="12,0">
+                            <StackPanel>
+                            <Grid Height="34" Margin="12,0">
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="14"/>
                                     <ColumnDefinition Width="96"/>
@@ -356,6 +357,56 @@
                                            TextTrimming="CharacterEllipsis"
                                            Foreground="{DynamicResource TextSecondaryBrush}"/>
                             </Grid>
+
+                            <!-- Subagents: compact nested lines (at most 4, then +N) -->
+                            <StackPanel Margin="26,0,12,5"
+                                        Visibility="{Binding Subagents, Converter={StaticResource CollectionToVisibility}}">
+                                <ItemsControl ItemsSource="{Binding Subagents, Converter={StaticResource SubagentVisibleItems}}" Focusable="False">
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate>
+                                            <Grid Margin="0,1.5">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                </Grid.ColumnDefinitions>
+                                                <Ellipse Grid.Column="0" Width="5" Height="5" Margin="0,0,7,0" VerticalAlignment="Center"
+                                                         Fill="{Binding Converter={StaticResource SubagentStatusBrush}}"/>
+                                                <TextBlock Grid.Column="1" Text="{Binding Title}" FontSize="10.5"
+                                                           Foreground="{DynamicResource TextSecondaryBrush}"
+                                                           TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
+                                                <TextBlock Grid.Column="2" Text="{Binding Converter={StaticResource SubagentModelOrAgent}}"
+                                                           FontSize="10" Margin="10,0,0,0" VerticalAlignment="Center"
+                                                           Foreground="{DynamicResource TextTertiaryBrush}">
+                                                    <TextBlock.Style>
+                                                        <Style TargetType="{x:Type TextBlock}">
+                                                            <Style.Triggers>
+                                                                <Trigger Property="Text" Value="">
+                                                                    <Setter Property="Visibility" Value="Collapsed"/>
+                                                                </Trigger>
+                                                            </Style.Triggers>
+                                                        </Style>
+                                                    </TextBlock.Style>
+                                                </TextBlock>
+                                            </Grid>
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+                                <TextBlock Text="{Binding Subagents, Converter={StaticResource SubagentOverflowText}}"
+                                           FontSize="10" Margin="12,1,0,0"
+                                           Foreground="{DynamicResource TextTertiaryBrush}">
+                                    <TextBlock.Style>
+                                        <Style TargetType="{x:Type TextBlock}">
+                                            <Style.Triggers>
+                                                <Trigger Property="Text" Value="">
+                                                    <Setter Property="Visibility" Value="Collapsed"/>
+                                                </Trigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </TextBlock.Style>
+                                </TextBlock>
+                            </StackPanel>
+                            </StackPanel>
                         </Border>
                         <DataTemplate.Triggers>
                             <Trigger SourceName="Row" Property="IsMouseOver" Value="True">

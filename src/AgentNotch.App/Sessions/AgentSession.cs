@@ -15,6 +15,15 @@ public enum SessionStatus
     Finished,
 }
 
+/// <summary>One delegated subagent running under a parent session (e.g. inside T3 Code).</summary>
+public sealed record SubagentInfo(
+    string Id,
+    string Title,
+    string? Agent,
+    string? Model,
+    SessionStatus Status,
+    DateTime StartedUtc);
+
 /// <summary>
 /// One live agent session from any supported tool. For Claude Code this is a
 /// registry entry (sessions\pid.json) joined with its transcript; for Codex a
@@ -87,4 +96,13 @@ public sealed class AgentSession
 
     /// <summary>Transcript last-write time (UTC) — "how recently did it do anything".</summary>
     public DateTime LastActivityUtc { get; set; }
+
+    /// <summary>T3 rows only: the provider's own session id for this thread.</summary>
+    public string? NativeId { get; set; }
+
+    /// <summary>T3 rows only: provider session ids of delegated child threads.</summary>
+    public IReadOnlyList<string> ChildNativeIds { get; set; } = Array.Empty<string>();
+
+    /// <summary>Delegated subagents associated with this session (empty when none).</summary>
+    public IReadOnlyList<SubagentInfo> Subagents { get; set; } = Array.Empty<SubagentInfo>();
 }

@@ -124,4 +124,32 @@ public class SessionListStabilityTests
         Assert.Same(original, vm.Usage[0]);
         Assert.Equal(0, notifications);
     }
+
+    [Fact]
+    public void SubagentStatusChangeAlone_ReplacesRowAndRaisesPropertyChanged()
+    {
+        var vm = new MainViewModel();
+        var started = new DateTime(2026, 12, 7, 12, 0, 0, DateTimeKind.Utc);
+        var before = Row("t3:thr-1", "demo-app", SessionStatus.Working);
+        before.Subagents = new[]
+        {
+            new SubagentInfo("sub-1", "Build store", "antigravity", "gemini-4-neon", SessionStatus.Working, started),
+        };
+        vm.UpdateSessions(new[] { before });
+        var firstInstance = vm.Sessions[0];
+
+        int notifications = 0;
+        vm.PropertyChanged += (_, _) => notifications++;
+
+        var after = Row("t3:thr-1", "demo-app", SessionStatus.Working);
+        after.Subagents = new[]
+        {
+            new SubagentInfo("sub-1", "Build store", "antigravity", "gemini-4-neon", SessionStatus.Finished, started),
+        };
+        vm.UpdateSessions(new[] { after });
+
+        Assert.NotSame(firstInstance, vm.Sessions[0]);
+        Assert.Equal(SessionStatus.Finished, vm.Sessions[0].Subagents[0].Status);
+        Assert.True(notifications > 0);
+    }
 }

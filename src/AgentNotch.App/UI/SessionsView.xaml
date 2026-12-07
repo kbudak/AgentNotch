@@ -37,6 +37,7 @@
                                 </Style.Triggers>
                             </Style>
                         </Border.Style>
+                        <StackPanel>
                         <Grid>
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="Auto"/>
@@ -251,6 +252,56 @@
                                        Foreground="{DynamicResource TextSecondaryBrush}"
                                        VerticalAlignment="Center"/>
                         </Grid>
+
+                        <!-- Subagents: compact nested lines (at most 4, then +N) -->
+                        <StackPanel Margin="38,5,18,0"
+                                    Visibility="{Binding Subagents, Converter={StaticResource CollectionToVisibility}}">
+                            <ItemsControl ItemsSource="{Binding Subagents, Converter={StaticResource SubagentVisibleItems}}" Focusable="False">
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate>
+                                        <Grid Margin="0,1.5">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="Auto"/>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="Auto"/>
+                                            </Grid.ColumnDefinitions>
+                                            <Ellipse Grid.Column="0" Width="6" Height="6" Margin="0,0,7,0" VerticalAlignment="Center"
+                                                     Fill="{Binding Converter={StaticResource SubagentStatusBrush}}"/>
+                                            <TextBlock Grid.Column="1" Text="{Binding Title}" FontSize="11"
+                                                       Foreground="{DynamicResource TextSecondaryBrush}"
+                                                       TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
+                                            <TextBlock Grid.Column="2" Text="{Binding Converter={StaticResource SubagentModelOrAgent}}"
+                                                       FontSize="10" Margin="8,0,0,0" VerticalAlignment="Center"
+                                                       Foreground="{DynamicResource TextTertiaryBrush}">
+                                                <TextBlock.Style>
+                                                    <Style TargetType="{x:Type TextBlock}">
+                                                        <Style.Triggers>
+                                                            <Trigger Property="Text" Value="">
+                                                                <Setter Property="Visibility" Value="Collapsed"/>
+                                                            </Trigger>
+                                                        </Style.Triggers>
+                                                    </Style>
+                                                </TextBlock.Style>
+                                            </TextBlock>
+                                        </Grid>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                            <TextBlock Text="{Binding Subagents, Converter={StaticResource SubagentOverflowText}}"
+                                       FontSize="10" Margin="13,1,0,0"
+                                       Foreground="{DynamicResource TextTertiaryBrush}">
+                                <TextBlock.Style>
+                                    <Style TargetType="{x:Type TextBlock}">
+                                        <Style.Triggers>
+                                            <Trigger Property="Text" Value="">
+                                                <Setter Property="Visibility" Value="Collapsed"/>
+                                            </Trigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </TextBlock.Style>
+                            </TextBlock>
+                        </StackPanel>
+                        </StackPanel>
                     </Border>
                     </Grid>
                     <DataTemplate.Triggers>

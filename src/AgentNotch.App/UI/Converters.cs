@@ -778,3 +778,65 @@ public static class TokenFormat
         return (value / 1_000_000.0).ToString("0.#", CultureInfo.InvariantCulture) + "M";
     }
 }
+
+/// <summary>Subagents list → first 4 entries so rows stay compact.</summary>
+public sealed class SubagentVisibleItemsConverter : IValueConverter
+{
+    public const int MaxVisible = 4;
+
+    public object Convert(object? value, Type targetType, object? parameter, CultureInfo culture)
+    {
+        if (value is IReadOnlyList<SubagentInfo> list)
+            return list.Count <= MaxVisible ? list : list.Take(MaxVisible).ToList();
+        return Array.Empty<SubagentInfo>();
+    }
+
+    public object ConvertBack(object? value, Type targetType, object? parameter, CultureInfo culture)
+        => Binding.DoNothing;
+}
+
+/// <summary>Subagents list → "+N" when more than 4 subagents exist, else "".</summary>
+public sealed class SubagentOverflowTextConverter : IValueConverter
+{
+    public object Convert(object? value, Type targetType, object? parameter, CultureInfo culture)
+    {
+        if (value is IReadOnlyList<SubagentInfo> list && list.Count > SubagentVisibleItemsConverter.MaxVisible)
+            return $"+{list.Count - SubagentVisibleItemsConverter.MaxVisible}";
+        return "";
+    }
+
+    public object ConvertBack(object? value, Type targetType, object? parameter, CultureInfo culture)
+        => Binding.DoNothing;
+}
+
+/// <summary>SubagentInfo → its themed status brush (blue working, orange needs-you, green finished).</summary>
+public sealed class SubagentStatusBrushConverter : IValueConverter
+{
+    public object Convert(object? value, Type targetType, object? parameter, CultureInfo culture)
+        => value is SubagentInfo s ? StatusBrushes.Of(s.Status) : StatusBrushes.Idle;
+
+    public object ConvertBack(object? value, Type targetType, object? parameter, CultureInfo culture)
+        => Binding.DoNothing;
+}
+
+/// <summary>SubagentInfo → model name when known, else readable agent brand.</summary>
+public sealed class SubagentModelOrAgentConverter : IValueConverter
+{
+    public object Convert(object? value, Type targetType, object? parameter, CultureInfo culture)
+    {
+        if (value is not SubagentInfo s) return "";
+        if (!string.IsNullOrWhiteSpace(s.Model)) return s.Model;
+        return s.Agent?.Trim().ToLowerInvariant() switch
+        {
+            "claude" => "Claude",
+            "codex" => "Codex",
+            "antigravity" => "Antigravity",
+            "cursor" => "Cursor",
+            "opencode" => "OpenCode",
+            _ => s.Agent ?? "",
+        };
+    }
+
+    public object ConvertBack(object? value, Type targetType, object? parameter, CultureInfo culture)
+        => Binding.DoNothing;
+}

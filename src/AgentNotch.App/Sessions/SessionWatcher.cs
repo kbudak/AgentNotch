@@ -37,6 +37,7 @@ public sealed class SessionWatcher : IDisposable
     private readonly string _codexDir;
     private readonly string _cursorProjectsDir;
     private readonly string _openCodeDb;
+    private readonly string _t3Db;
     // Non-claude sources and process probing are disabled when a test injects
     // its own claudeHome — unit tests must stay hermetic.
     private readonly bool _multiSource;
@@ -51,10 +52,13 @@ public sealed class SessionWatcher : IDisposable
     private volatile IReadOnlyList<AgentSession> _codexLatest = Array.Empty<AgentSession>();
     private volatile bool _codexInitialized;
     private volatile IReadOnlyList<AgentSession> _openCodeLatest = Array.Empty<AgentSession>();
+    private volatile IReadOnlyList<AgentSession> _t3Latest = Array.Empty<AgentSession>();
+    private volatile bool _t3Initialized;
     private volatile IReadOnlyList<AgentSession> _lastClaude = Array.Empty<AgentSession>();
     private string _cursorSig = "";
     private string _codexSig = "";
     private string _openCodeSig = "";
+    private string _t3Sig = "";
 
     /// <summary>Fresh snapshot after any change. Any thread; emissions are ≥1s apart.</summary>
     public event Action<IReadOnlyList<AgentSession>>? SessionsChanged;
@@ -70,6 +74,7 @@ public sealed class SessionWatcher : IDisposable
         _cursorProjectsDir = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".cursor", "projects");
         _openCodeDb = OpenCodeStore.DefaultDbPath;
+        _t3Db = T3Store.DefaultDbPath;
         _emitTimer = new Timer(_ => Emit(), null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
     }
 
@@ -117,6 +122,7 @@ public sealed class SessionWatcher : IDisposable
             RefreshCursorFast(); // must not wait on Claude file IO — that can stall for minutes
             RefreshCodexFast(); // reasoning/tool transitions must not wait on Claude's full snapshot
             RefreshOpenCodeFast(); // OpenCode reads its own SQLite store; keep it off the Claude path
+            RefreshT3Fast(); // T3 Code reads its own SQLite store; keep it off the Claude path
             Kick();
         }
         catch (Exception ex)
@@ -230,6 +236,39 @@ public sealed class SessionWatcher : IDisposable
             AppLog.Write("SessionWatcher: opencode fast refresh: " + ex.Message);
         }
     }
+
+    /// <summary>
+    /// T3 Code stores live threads and subagents in its own SQLite projection store.
+    /// Gated on the T3 Code process so closing T3 clears its rows immediately; its
+    /// change signature includes subagent ids and statuses so a subagent update alone
+    /// pushes a fresh snapshot.
+    /// </summary>
+    private void RefreshT3Fast()
+    {
+        if (!_multiSource) return;
+        try
+        {
+            var now = DateTime.UtcNow;
+            var t3 = T3Running() && File.Exists(_t3Db)
+                ? T3Store.Collect(_t3Db, now)
+                : (IReadOnlyList<AgentSession>)Array.Empty<AgentSession>();
+            _t3Latest = t3;
+            _t3Initialized = true;
+            var sig = T3Signature(t3);
+            if (sig == _t3Sig) return;
+            _t3Sig = sig;
+            Publish(MergeSources(_lastClaude, now));
+        }
+        catch (Exception ex)
+        {
+            AppLog.Write("SessionWatcher: t3 fast refresh: " + ex.Message);
+        }
+    }
+
+    public static string T3Signature(IReadOnlyList<AgentSession> sessions) =>
+        string.Join("|", sessions.Select(s =>
+            $"{s.SessionId}:{s.Status}:{s.IsThinking}:{s.NeedsApproval}:{s.CurrentTool}:{s.CurrentTarget}:{s.LastMessage}:[" +
+            string.Join(",", s.Subagents.Select(sa => $"{sa.Id}:{(int)sa.Status}:{sa.Title}")) + "]"));
 
     private void Publish(IReadOnlyList<AgentSession> snapshot)
     {
@@ -346,6 +385,12 @@ public sealed class SessionWatcher : IDisposable
                 session.HostLabel = "Claude Desktop";
                 continue;
             }
+            if (session.Entrypoint == "t3-code")
+            {
+                session.Host = "t3code";
+                session.HostLabel = "T3 Code";
+                continue;
+            }
             if (session.Pid <= 0) continue;
             try
             {
@@ -415,6 +460,38 @@ public sealed class SessionWatcher : IDisposable
             AppLog.Write("SessionWatcher: opencode collect: " + ex.Message);
         }
 
+        try
+        {
+            var t3 = _t3Latest;
+            if (!_t3Initialized && File.Exists(_t3Db) && T3Running())
+            {
+                t3 = T3Store.Collect(_t3Db, now);
+                _t3Latest = t3;
+                _t3Initialized = true;
+            }
+            if (t3.Count > 0)
+            {
+                merged = MergeT3Sessions(merged, t3);
+                foreach (var s in merged)
+                {
+                    if (s.Host == "t3code" && s.Usage.Count == 0)
+                    {
+                        if (string.Equals(s.Agent, "claude", StringComparison.OrdinalIgnoreCase) && claudeUsage.Count > 0)
+                            s.Usage = claudeUsage;
+                        else if (string.Equals(s.Agent, "antigravity", StringComparison.OrdinalIgnoreCase))
+                        {
+                            var gu = AntigravityClient.LatestGeminiUsage;
+                            if (gu.Count > 0) s.Usage = gu;
+                        }
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            AppLog.Write("SessionWatcher: t3 merge: " + ex.Message);
+        }
+
         static int Rank(SessionStatus s) => s switch
         {
             SessionStatus.NeedsYou => 0,
@@ -428,6 +505,136 @@ public sealed class SessionWatcher : IDisposable
             .ToList();
     }
 
+    /// <summary>
+    /// Pure merge of T3 Code rows into an existing multi-source snapshot:
+    ///  * For <c>claude</c>: enrich the matching Claude row whose Entrypoint is
+    ///    "t3-code" and Cwd matches (keeping its SessionId and Pid so permission
+    ///    prompts and process liveness stay intact), copying Subagents and setting
+    ///    Host/HostLabel; only append the T3 row if no matching Claude row exists.
+    ///  * For <c>codex</c> and <c>antigravity</c>: replace the same-agent, same-cwd
+    ///    non-T3 row with the T3 row so a T3 thread never appears twice.
+    ///  * Unrelated rows are left untouched.
+    /// </summary>
+    public static List<AgentSession> MergeT3Sessions(
+        IReadOnlyList<AgentSession> existing,
+        IReadOnlyList<AgentSession> t3Sessions)
+    {
+        var result = new List<AgentSession>(existing);
+        if (t3Sessions.Count == 0) return result;
+
+        static int StatusRank(SessionStatus s) => s switch
+        {
+            SessionStatus.NeedsYou => 0,
+            SessionStatus.Working => 1,
+            _ => 2,
+        };
+
+        // Collector ids are either bare (claude) or "<agent>:<id>" (codex, antigravity).
+        static bool Is(AgentSession r, string? id) =>
+            !string.IsNullOrEmpty(id) && (r.SessionId == id || r.SessionId == r.Agent + ":" + id);
+
+        // A delegated child already shows under its parent, whatever cwd it reports.
+        var childIds = t3Sessions.SelectMany(s => s.ChildNativeIds).ToList();
+        result.RemoveAll(r => childIds.Any(id => Is(r, id)));
+
+        var enrichedClaudeIndices = new HashSet<int>();
+
+        foreach (var t3 in t3Sessions)
+        {
+            var t3Cwd = NormalizePath(t3.Cwd);
+            var agent = (t3.Agent ?? "").Trim().ToLowerInvariant();
+
+            if (agent == "claude")
+            {
+                // Exact thread first; cwd is only the fallback for a registry id that went stale.
+                int matchIdx = result.FindIndex(r => r.Entrypoint == "t3-code" && Is(r, t3.NativeId));
+                if (matchIdx < 0 && t3Cwd.Length > 0)
+                {
+                    for (int i = 0; i < result.Count; i++)
+                    {
+                        if (enrichedClaudeIndices.Contains(i)) continue;
+                        var r = result[i];
+                        if (t3Sessions.Any(o => Is(r, o.NativeId))) continue; // another thread's row
+                        if (string.Equals(r.Agent, "claude", StringComparison.OrdinalIgnoreCase) &&
+                            string.Equals(r.Entrypoint, "t3-code", StringComparison.OrdinalIgnoreCase) &&
+                            string.Equals(NormalizePath(r.Cwd), t3Cwd, StringComparison.OrdinalIgnoreCase))
+                        {
+                            matchIdx = i;
+                            break;
+                        }
+                    }
+                }
+
+                if (matchIdx >= 0)
+                {
+                    enrichedClaudeIndices.Add(matchIdx);
+                    var r = result[matchIdx];
+                    var enriched = new AgentSession
+                    {
+                        SessionId = r.SessionId,
+                        Agent = r.Agent,
+                        Host = "t3code",
+                        HostLabel = "T3 Code",
+                        Model = !string.IsNullOrEmpty(r.Model) ? r.Model : t3.Model,
+                        Usage = r.Usage,
+                        StartedUtc = r.StartedUtc != default ? r.StartedUtc : t3.StartedUtc,
+                        Cwd = r.Cwd,
+                        ProjectName = r.ProjectName,
+                        Entrypoint = r.Entrypoint,
+                        Pid = r.Pid,
+                        Status = StatusRank(t3.Status) < StatusRank(r.Status) ? t3.Status : r.Status,
+                        IsThinking = StatusRank(t3.Status) < StatusRank(r.Status) ? t3.IsThinking : r.IsThinking,
+                        NeedsApproval = r.NeedsApproval || (StatusRank(t3.Status) < StatusRank(r.Status) && t3.NeedsApproval),
+                        CurrentTool = r.CurrentTool ?? (StatusRank(t3.Status) < StatusRank(r.Status) ? t3.CurrentTool : null),
+                        CurrentTarget = r.CurrentTarget ?? (StatusRank(t3.Status) < StatusRank(r.Status) ? t3.CurrentTarget : null),
+                        LastMessage = StatusRank(t3.Status) < StatusRank(r.Status) && string.IsNullOrEmpty(r.CurrentTool)
+                            ? t3.LastMessage
+                            : r.LastMessage,
+                        TokensSpent = r.TokensSpent,
+                        LastActivityUtc = t3.LastActivityUtc > r.LastActivityUtc ? t3.LastActivityUtc : r.LastActivityUtc,
+                        Subagents = t3.Subagents,
+                    };
+                    result[matchIdx] = enriched;
+                }
+                else
+                {
+                    result.Add(t3);
+                }
+            }
+            else if (agent is "codex" or "antigravity")
+            {
+                IReadOnlyList<UsageWindow>? preservedUsage = null;
+                {
+                    for (int i = result.Count - 1; i >= 0; i--)
+                    {
+                        var r = result[i];
+                        if (!string.Equals(r.Host, "t3code", StringComparison.OrdinalIgnoreCase) &&
+                            string.Equals(r.Agent, agent, StringComparison.OrdinalIgnoreCase) &&
+                            (Is(r, t3.NativeId) ||
+                             (t3Cwd.Length > 0 && string.Equals(NormalizePath(r.Cwd), t3Cwd, StringComparison.OrdinalIgnoreCase))))
+                        {
+                            if (preservedUsage is null && r.Usage.Count > 0)
+                                preservedUsage = r.Usage;
+                            result.RemoveAt(i);
+                        }
+                    }
+                }
+                if (preservedUsage is not null && t3.Usage.Count == 0)
+                    t3.Usage = preservedUsage;
+                result.Add(t3);
+            }
+            else
+            {
+                result.Add(t3);
+            }
+        }
+
+        return result;
+    }
+
+    private static string NormalizePath(string? path)
+        => string.IsNullOrWhiteSpace(path) ? "" : path.Trim().Replace('/', '\\').TrimEnd('\\');
+
     /// <summary>Is a Cursor window (or its headless CLI agent) actually running?</summary>
     private static bool CursorRunning() =>
         Interop.ProcessTree.AnyRunning("Cursor", "cursor-agent");
@@ -435,6 +642,10 @@ public sealed class SessionWatcher : IDisposable
     /// <summary>Is the OpenCode CLI running? (Its store is only meaningful while it is.)</summary>
     private static bool OpenCodeRunning() =>
         Interop.ProcessTree.AnyRunning("opencode", "opencode.exe");
+
+    /// <summary>Is T3 Code running? (Observed process name "T3 Code (Beta)"; also accept "T3 Code".)</summary>
+    private static bool T3Running() =>
+        Interop.ProcessTree.AnyRunning("T3 Code (Beta)", "T3 Code");
 
     // ---------- file system watchers ----------
 

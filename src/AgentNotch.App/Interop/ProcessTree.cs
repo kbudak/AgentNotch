@@ -162,6 +162,7 @@ public static class ProcessTree
     {
         "Orca", "orca-terminal-daemon", "Code", "Code - Insiders",
         "Cursor", "Antigravity", "Windsurf", "devenv", "ChatGPT", "Codex",
+        "T3 Code (Beta)", "T3 Code",
     };
 
     /// <summary>Exe name (no extension) of a pid's parent, or null when orphaned/unknown.</summary>
@@ -228,6 +229,8 @@ public static class ProcessTree
         if (name.Equals("orca-terminal-daemon", StringComparison.OrdinalIgnoreCase)) return "orca";
         if (name.Equals("ChatGPT", StringComparison.OrdinalIgnoreCase)) return "chatgpt";
         if (name.Equals("Codex", StringComparison.OrdinalIgnoreCase)) return "codex";
+        if (name.Equals("T3 Code (Beta)", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("T3 Code", StringComparison.OrdinalIgnoreCase)) return "t3code";
         return null;
     }
 
@@ -250,6 +253,8 @@ public static class ProcessTree
         ["devenv"] = "Visual Studio",
         ["ChatGPT"] = "ChatGPT",
         ["Codex"] = "Codex",
+        ["T3 Code (Beta)"] = "T3 Code",
+        ["T3 Code"] = "T3 Code",
         ["WindowsTerminal"] = "Windows Terminal",
         ["wt"] = "Windows Terminal",
         ["powershell"] = "PowerShell",

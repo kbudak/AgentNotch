@@ -724,6 +724,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
         s.SessionId, s.Agent, (int)s.Status, s.ProjectName, s.Cwd, s.Model, s.HostLabel,
         s.CurrentTool, s.CurrentTarget, s.LastMessage, s.TokensSpent, s.IsThinking, s.NeedsApproval,
         s.Usage is { Count: > 0 } u ? string.Join(',', u.Select(w => $"{w.Label}:{w.UsedPct}:{w.ResetsAtUtc?.Ticks}")) : "",
+        s.Subagents is { Count: > 0 } subs ? string.Join(',', subs.Select(sa => $"{sa.Id}:{(int)sa.Status}:{sa.Title}:{sa.Model}:{sa.Agent}")) : "",
         (long)(now - s.StartedUtc).TotalMinutes);
 
     // ---------------------------------------------------------------- hover

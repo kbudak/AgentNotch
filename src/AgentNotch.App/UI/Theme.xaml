@@ -36,6 +36,10 @@
     <ui:BoolToCollapsedConverter x:Key="BoolToCollapsed"/>
     <ui:EqualsParamConverter x:Key="EqualsParam"/>
     <ui:StateVisibilityConverter x:Key="StateVisibility"/>
+    <ui:SubagentVisibleItemsConverter x:Key="SubagentVisibleItems"/>
+    <ui:SubagentOverflowTextConverter x:Key="SubagentOverflowText"/>
+    <ui:SubagentStatusBrushConverter x:Key="SubagentStatusBrush"/>
+    <ui:SubagentModelOrAgentConverter x:Key="SubagentModelOrAgent"/>
     <BooleanToVisibilityConverter x:Key="BoolToVis"/>
 
     <!-- Console theme only (see ConsoleConverters.cs for why its rules differ). -->

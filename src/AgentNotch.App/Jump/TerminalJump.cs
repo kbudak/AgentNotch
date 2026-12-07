@@ -66,6 +66,11 @@ public static class TerminalJump
             return false;
         }
 
+        // T3 Code hosts sessions across any provider (claude, codex, antigravity),
+        // so route it before the agent-specific fallbacks.
+        if (string.Equals(session.Host, "t3code", StringComparison.OrdinalIgnoreCase))
+            return FocusT3Code(session);
+
         switch (session.Agent)
         {
             case "codex":
@@ -125,13 +130,18 @@ public static class TerminalJump
     private static bool Usable(IntPtr hwnd)
         => hwnd != IntPtr.Zero && NativeMethods.IsWindowVisible(hwnd);
 
+    private static bool IsT3CodeProcess(string name) =>
+        name.Equals("T3 Code (Beta)", StringComparison.OrdinalIgnoreCase) ||
+        name.Equals("T3 Code", StringComparison.OrdinalIgnoreCase);
+
     private static bool IsEditorHostProcess(string name) =>
         name.Equals("Orca", StringComparison.OrdinalIgnoreCase) ||
         name.Equals("Code", StringComparison.OrdinalIgnoreCase) ||
         name.Equals("Code - Insiders", StringComparison.OrdinalIgnoreCase) ||
         name.Equals("Cursor", StringComparison.OrdinalIgnoreCase) ||
         name.Equals("Antigravity", StringComparison.OrdinalIgnoreCase) ||
-        name.Equals("Windsurf", StringComparison.OrdinalIgnoreCase);
+        name.Equals("Windsurf", StringComparison.OrdinalIgnoreCase) ||
+        IsT3CodeProcess(name);
 
     /// <summary>Raise a running editor's window (project title preferred), else any.</summary>
     private static bool FocusRunningEditorHost(AgentSession session)
@@ -330,14 +340,30 @@ public static class TerminalJump
         return Activate(hwnd);
     }
 
+    /// <summary>Visible T3 Code window, preferring one titled for the project.</summary>
+    private static bool FocusT3Code(AgentSession session)
+    {
+        string folder = FolderOf(session);
+        IntPtr hwnd = FindProcessWindowPreferTitle(IsT3CodeProcess, folder);
+        if (hwnd == IntPtr.Zero)
+        {
+            AppLog.Write($"jump: no visible T3 Code window (folder='{folder}')");
+            return false;
+        }
+        return Activate(hwnd);
+    }
+
     /// <summary>
     /// Window of the app hosting the session ("cursor" | "antigravity" |
-    /// "vscode"), preferring one titled for the project. False when the host is
+    /// "vscode" | "t3code"), preferring one titled for the project. False when the host is
     /// unknown or no window was activated — the caller then falls back to the
     /// entrypoint-based strategy.
     /// </summary>
     private static bool FocusHostApp(string host, AgentSession session)
     {
+        if (host.Equals("t3code", StringComparison.OrdinalIgnoreCase))
+            return FocusT3Code(session);
+
         string? process = host.ToLowerInvariant() switch
         {
             "cursor" => "Cursor",
