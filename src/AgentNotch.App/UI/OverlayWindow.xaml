@@ -878,6 +878,7 @@
                                             <MultiDataTrigger.Conditions>
                                                 <Condition Binding="{Binding Theme}" Value="minimal"/>
                                                 <Condition Binding="{Binding Sessions.Count}" Value="1"/>
+                                                <Condition Binding="{Binding HasLeadSubagents}" Value="False"/>
                                             </MultiDataTrigger.Conditions>
                                             <Setter Property="Visibility" Value="Collapsed"/>
                                         </MultiDataTrigger>

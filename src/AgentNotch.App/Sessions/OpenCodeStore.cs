@@ -36,16 +36,19 @@ public static class OpenCodeStore
         Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
         ".local", "share", "opencode", "opencode.db");
 
+    private sealed record OpenCodeEntry(AgentSession Session, string RawId, string? ParentId, string? Title);
+
     public static List<AgentSession> Collect(string dbPath, DateTime nowUtc)
     {
-        var sessions = new List<AgentSession>();
+        var entries = new List<OpenCodeEntry>();
         try
         {
-            if (!File.Exists(dbPath)) return sessions;
+            if (!File.Exists(dbPath)) return new List<AgentSession>();
             using var conn = Open(dbPath);
-            if (conn is null) return sessions;
+            if (conn is null) return new List<AgentSession>();
 
             var pending = ReadPending(conn);
+            bool hasParentCol = HasColumn(conn, "session_v2", "parent_id");
             long cutoff = new DateTimeOffset(nowUtc - WorkingKeep).ToUnixTimeMilliseconds();
 
             using var cmd = conn.CreateCommand();
@@ -53,7 +56,8 @@ public static class OpenCodeStore
                 "select id, directory, title, model, " +
                 "       coalesce(tokens_input,0), coalesce(tokens_output,0), " +
                 "       coalesce(tokens_cache_read,0), coalesce(tokens_cache_write,0), " +
-                "       time_created, time_updated, time_idle " +
+                "       time_created, time_updated, time_idle" +
+                (hasParentCol ? ", parent_id " : " ") +
                 "from session_v2 " +
                 "where coalesce(time_archived,0) = 0 " +
                 "  and coalesce(time_updated, time_created, 0) >= $cutoff";
@@ -64,13 +68,19 @@ public static class OpenCodeStore
             {
                 try
                 {
+                    var rawId = reader.GetString(0);
+                    var title = reader.IsDBNull(2) ? null : reader.GetString(2);
+                    var parentId = hasParentCol && !reader.IsDBNull(11) ? reader.GetString(11) : null;
+                    if (string.IsNullOrWhiteSpace(parentId) || string.Equals(parentId, rawId, StringComparison.OrdinalIgnoreCase))
+                        parentId = null;
+
                     var session = Build(conn, reader, pending, nowUtc);
                     if (session is null) continue;
                     var keep = session.Status is SessionStatus.Working or SessionStatus.NeedsYou
                         ? WorkingKeep
                         : IdleKeep;
                     if (nowUtc - session.LastActivityUtc > keep) continue;
-                    sessions.Add(session);
+                    entries.Add(new OpenCodeEntry(session, rawId, parentId, title));
                 }
                 catch (Exception ex)
                 {
@@ -83,19 +93,159 @@ public static class OpenCodeStore
             AppLog.Write("opencode: collect failed: " + ex.Message);
         }
 
-        // A task and its reviewer/sub-agent sessions share a working directory;
-        // collapse them to one row (most urgent, then most recent) so a single
-        // session never sprouts phantom duplicates — same rule Codex uses.
-        return sessions
-            .GroupBy(s => string.IsNullOrEmpty(s.Cwd) ? s.SessionId : s.Cwd,
-                     StringComparer.OrdinalIgnoreCase)
-            .Select(g => g
+        // Link parent_id child sessions as Subagents on their parent row.
+        var sessions = LinkSubagents(entries);
+
+        // Keep all simultaneously active (Working/NeedsYou) top-level sessions even in the
+        // same directory; collapse Finished leftovers so a Finished sibling alongside a
+        // Working one still collapses cleanly.
+        var merged = new List<AgentSession>(sessions.Count);
+        foreach (var group in sessions.GroupBy(
+                     s => string.IsNullOrEmpty(s.Cwd) ? s.SessionId : s.Cwd,
+                     StringComparer.OrdinalIgnoreCase))
+        {
+            var active = group
+                .Where(s => s.Status is SessionStatus.Working or SessionStatus.NeedsYou)
                 .OrderBy(s => Rank(s.Status))
                 .ThenByDescending(s => s.LastActivityUtc)
-                .First())
+                .ToList();
+            if (active.Count > 0)
+            {
+                merged.AddRange(active);
+            }
+            else
+            {
+                var latest = group.OrderByDescending(s => s.LastActivityUtc).FirstOrDefault();
+                if (latest is not null) merged.Add(latest);
+            }
+        }
+
+        return merged
             .OrderBy(s => Rank(s.Status))
             .ThenByDescending(s => s.LastActivityUtc)
             .ToList();
+    }
+
+    private static bool HasColumn(SqliteConnection conn, string table, string column)
+    {
+        try
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = $"pragma table_info({table})";
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                if (!reader.IsDBNull(1) && string.Equals(reader.GetString(1), column, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+        }
+        catch { }
+        return false;
+    }
+
+    private static List<AgentSession> LinkSubagents(List<OpenCodeEntry> entries)
+    {
+        var parents = new List<OpenCodeEntry>();
+        var parentById = new Dictionary<string, OpenCodeEntry>(StringComparer.OrdinalIgnoreCase);
+        var children = new List<OpenCodeEntry>();
+        var parentLink = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var e in entries)
+        {
+            if (string.IsNullOrEmpty(e.ParentId))
+            {
+                parents.Add(e);
+                parentById[e.RawId] = e;
+            }
+            else
+            {
+                children.Add(e);
+                parentLink[e.RawId] = e.ParentId;
+            }
+        }
+
+        if (children.Count == 0)
+            return parents.Select(p => p.Session).ToList();
+
+        string ResolveRoot(string id)
+        {
+            var cur = id;
+            for (int depth = 0; depth < 8; depth++)
+            {
+                if (!parentLink.TryGetValue(cur, out var next)
+                    || string.IsNullOrEmpty(next)
+                    || string.Equals(next, cur, StringComparison.OrdinalIgnoreCase))
+                    break;
+                cur = next;
+            }
+            return cur;
+        }
+
+        var attached = new Dictionary<AgentSession, List<(SubagentInfo Info, DateTime ActivityUtc)>>();
+        foreach (var child in children)
+        {
+            var rootId = ResolveRoot(child.ParentId!);
+            if (!parentById.TryGetValue(rootId, out var parent))
+            {
+                if (child.Session.Status is SessionStatus.Working or SessionStatus.NeedsYou)
+                    parents.Add(child);
+                continue;
+            }
+
+            if (!attached.TryGetValue(parent.Session, out var list))
+            {
+                list = new List<(SubagentInfo, DateTime)>();
+                attached[parent.Session] = list;
+            }
+
+            var subTitle = !string.IsNullOrWhiteSpace(child.Title)
+                ? Squash(child.Title!, 70)
+                : !string.IsNullOrWhiteSpace(child.Session.CurrentTarget)
+                    ? Squash(child.Session.CurrentTarget!, 70)
+                    : Squash(child.Session.LastMessage ?? child.RawId, 70);
+
+            list.Add((
+                new SubagentInfo(
+                    Id: child.RawId,
+                    Title: subTitle,
+                    Agent: "opencode",
+                    Model: child.Session.Model,
+                    Status: child.Session.Status,
+                    StartedUtc: child.Session.StartedUtc),
+                child.Session.LastActivityUtc));
+        }
+
+        var result = new List<AgentSession>(parents.Count);
+        foreach (var p in parents)
+        {
+            var s = p.Session;
+            if (attached.TryGetValue(s, out var subs) && subs.Count > 0)
+            {
+                var ordered = subs
+                    .OrderBy(x => Rank(x.Info.Status))
+                    .ThenByDescending(x => x.ActivityUtc)
+                    .ToList();
+                s.Subagents = ordered.Select(x => x.Info).ToList();
+
+                var newest = ordered.Max(x => x.ActivityUtc);
+                if (newest > s.LastActivityUtc) s.LastActivityUtc = newest;
+
+                var top = ordered[0].Info;
+                if (Rank(top.Status) < Rank(s.Status))
+                {
+                    s.Status = top.Status;
+                    s.IsThinking = false;
+                    if (string.IsNullOrEmpty(s.CurrentTarget))
+                    {
+                        s.CurrentTarget = "Subagent: " + top.Title;
+                        s.LastMessage = s.CurrentTarget;
+                    }
+                }
+            }
+            result.Add(s);
+        }
+
+        return result;
     }
 
     private static int Rank(SessionStatus s) => s switch

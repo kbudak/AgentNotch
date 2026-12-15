@@ -367,6 +367,9 @@ public sealed class MainViewModel : INotifyPropertyChanged
         }
     }
 
+    /// <summary>True when the single lead session has delegated subagents that should be shown in Minimal theme.</summary>
+    public bool HasLeadSubagents => LeadSession?.Subagents is { Count: > 0 };
+
     /// <summary>"idle" | "working" | "needsyou" | "prompt" | "finished" — drives the pill dot.</summary>
     public string StateKind
     {
@@ -950,6 +953,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
         Raise(nameof(LeadProjectName));
         Raise(nameof(LeadUsageText));
         Raise(nameof(LeadSession));
+        Raise(nameof(HasLeadSubagents));
         Raise(nameof(ShellState));
         Raise(nameof(BlockedOnYou));
         Raise(nameof(Headline));

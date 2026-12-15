@@ -667,13 +667,35 @@ public static class TranscriptTail
                 // future-dated record cannot make a session look eternally fresh.
                 var activityUtc = LastTurnTimeUtc(events) ?? mtimeUtc;
                 if (activityUtc > nowUtc) activityUtc = nowUtc;
+
+                var subagents = CollectSubagents(file, nowUtc, touched, out var latestSubUtc);
+                if (latestSubUtc > activityUtc) activityUtc = latestSubUtc;
                 var age = nowUtc - activityUtc;
 
                 TimeSpan? statusAge = reg.StatusUpdatedAtUtc is { } su ? nowUtc - su : null;
                 var status = DeriveStatus(events, age, reg.Status, statusAge);
 
+                // Live subagents keep the parent session active even when the parent turn
+                // already returned (e.g. background Agent/Task runs).
+                int workingSubs = 0;
+                SubagentInfo? leadSub = null;
+                foreach (var sa in subagents)
+                {
+                    if (sa.Status == SessionStatus.NeedsYou)
+                    {
+                        if (status != SessionStatus.NeedsYou) status = SessionStatus.NeedsYou;
+                        leadSub ??= sa;
+                    }
+                    else if (sa.Status == SessionStatus.Working)
+                    {
+                        workingSubs++;
+                        if (status == SessionStatus.Finished) status = SessionStatus.Working;
+                        leadSub ??= sa;
+                    }
+                }
+
                 // Only agents running NOW: drop any non-working session gone quiet.
-                if (status != SessionStatus.Working && age > IdleKeep) continue;
+                if (status != SessionStatus.Working && status != SessionStatus.NeedsYou && age > IdleKeep) continue;
 
                 spendCache.TryGetValue(reg.SessionId, out var prevSpend);
                 // Nothing appended since the last pass -> AddSpend would open the
@@ -690,6 +712,18 @@ public static class TranscriptTail
                 // row says where the question is; clicking it jumps there.
                 if (browserGate) target = "Waiting for you to allow it";
 
+                // If the parent is idle/waiting while subagents are running, surface what
+                // the subagent(s) are doing rather than leaving a stale completed message.
+                if (target is null && leadSub is not null)
+                {
+                    if (leadSub.Status == SessionStatus.NeedsYou)
+                        target = "Subagent waiting: " + leadSub.Title;
+                    else if (workingSubs > 1)
+                        target = $"{workingSubs} subagents running";
+                    else if (workingSubs == 1)
+                        target = "Subagent: " + leadSub.Title;
+                }
+
                 // Mid-thought there is no tool to name, so the row would fall back to
                 // the previous narration — which reads as if the turn were over, the
                 // very impression the status fix exists to correct. Say what is
@@ -702,17 +736,20 @@ public static class TranscriptTail
                 candidates.Add(new AgentSession
                 {
                     SessionId = reg.SessionId,
+                    Model = PrettyClaudeModel(LastModel(events), includePrefix: true),
                     Cwd = cwd,
                     ProjectName = ProjectNameOf(cwd),
                     Entrypoint = reg.Entrypoint,
                     StartedUtc = startedUtc,
                     Pid = reg.Pid,
                     Status = status,
+                    IsThinking = status == SessionStatus.Working && tool is null && leadSub is null,
                     CurrentTool = tool,
                     CurrentTarget = target,
                     LastMessage = Excerpt(LastAssistantText(events), 120),
                     TokensSpent = spend.Tokens,
                     LastActivityUtc = activityUtc,
+                    Subagents = subagents,
                 });
             }
             catch (Exception ex)
@@ -738,8 +775,376 @@ public static class TranscriptTail
         return byProject.Values
             .OrderBy(s => StatusRank(s.Status))
             .ThenByDescending(s => s.LastActivityUtc)
-            .Take(6)
+            .Take(10)
             .ToList();
+    }
+
+    /// <summary>
+    /// Discovers Claude Code subagents spawned under a parent session transcript
+    /// (<c>&lt;project&gt;/&lt;sessionId&gt;/subagents/agent-*.jsonl</c> + optional
+    /// <c>*.meta.json</c>). Keeps active subagents (within <see cref="BusyMax"/>) and
+    /// recently-finished subagents (within <see cref="IdleKeep"/>), sorted by urgency
+    /// then recency.
+    /// </summary>
+    internal static List<SubagentInfo> CollectSubagents(
+        string parentTranscriptPath,
+        DateTime nowUtc,
+        HashSet<string>? touched,
+        out DateTime latestActivityUtc)
+    {
+        latestActivityUtc = DateTime.MinValue;
+        var list = new List<(SubagentInfo Info, DateTime ActivityUtc)>();
+        try
+        {
+            var parentDir = Path.GetDirectoryName(parentTranscriptPath);
+            var sessionId = Path.GetFileNameWithoutExtension(parentTranscriptPath);
+            if (string.IsNullOrEmpty(parentDir) || string.IsNullOrEmpty(sessionId))
+                return new List<SubagentInfo>();
+
+            var subDir = Path.Combine(parentDir, sessionId, "subagents");
+            if (!Directory.Exists(subDir))
+                return new List<SubagentInfo>();
+
+            foreach (var subPath in Directory.EnumerateFiles(subDir, "*.jsonl"))
+            {
+                try
+                {
+                    var fi = new FileInfo(subPath);
+                    if (!fi.Exists) continue;
+
+                    var metaPath = Path.ChangeExtension(subPath, ".meta.json");
+                    var meta = ReadSubagentMeta(metaPath, out var metaMtimeUtc);
+
+                    // Fast path: skip old finished subagents without reading their JSONL tail.
+                    var probeTime = fi.LastWriteTimeUtc;
+                    if (metaMtimeUtc > probeTime) probeTime = metaMtimeUtc;
+                    if (nowUtc - probeTime > BusyMax) continue;
+                    if (meta.Finished == true && nowUtc - probeTime > IdleKeep) continue;
+
+                    touched?.Add(subPath);
+                    var subEvents = ReadTailEventsCached(subPath, fi.LastWriteTimeUtc, fi.Length);
+                    var subTurnUtc = LastTurnTimeUtc(subEvents);
+                    var subActivityUtc = subTurnUtc ?? fi.LastWriteTimeUtc;
+                    if (subActivityUtc > nowUtc) subActivityUtc = nowUtc;
+                    var subAge = nowUtc - subActivityUtc;
+
+                    SessionStatus subStatus;
+                    if (meta.Finished == true && (subTurnUtc is null || subTurnUtc.Value <= metaMtimeUtc.AddSeconds(2)))
+                    {
+                        subStatus = SessionStatus.Finished;
+                    }
+                    else if (subEvents.Count == 0)
+                    {
+                        subStatus = nowUtc - fi.LastWriteTimeUtc < WorkingGrace
+                            ? SessionStatus.Working
+                            : SessionStatus.Finished;
+                    }
+                    else
+                    {
+                        string? regHint = meta.Finished == false ? "busy" : null;
+                        TimeSpan? hintAge = meta.Finished == false && metaMtimeUtc != DateTime.MinValue
+                            ? nowUtc - metaMtimeUtc
+                            : null;
+                        subStatus = DeriveStatus(subEvents, subAge, regHint, hintAge);
+                    }
+
+                    if (subStatus == SessionStatus.Finished && subAge > IdleKeep) continue;
+                    if (subStatus != SessionStatus.Finished && subAge > BusyMax) continue;
+
+                    if (subActivityUtc > latestActivityUtc) latestActivityUtc = subActivityUtc;
+
+                    var agentId = Path.GetFileNameWithoutExtension(subPath);
+                    if (agentId.StartsWith("agent-", StringComparison.OrdinalIgnoreCase))
+                        agentId = agentId[6..];
+
+                    string? toolTarget = null;
+                    if (subStatus != SessionStatus.Finished)
+                    {
+                        var (_, tgt) = LastToolUse(subEvents);
+                        toolTarget = tgt;
+                    }
+
+                    var title = Excerpt(meta.Description, 60)
+                        ?? Excerpt(meta.AgentType, 40)
+                        ?? toolTarget
+                        ?? Excerpt(FirstUserText(subEvents), 50)
+                        ?? "Subagent " + agentId[..Math.Min(6, agentId.Length)];
+
+                    var model = PrettyClaudeModel(LastModel(subEvents) ?? meta.PickedEffortModel ?? meta.Model, includePrefix: false);
+                    var startedUtc = fi.CreationTimeUtc != default ? fi.CreationTimeUtc : subActivityUtc;
+                    list.Add((new SubagentInfo(agentId, title, "claude", model, subStatus, startedUtc), subActivityUtc));
+                }
+                catch { /* skip transient/disappearing subagent */ }
+            }
+        }
+        catch (Exception ex)
+        {
+            AppLog.Write("sessions: subagent scan failed: " + ex.Message);
+        }
+
+        static int SubRank(SessionStatus s) => s switch
+        {
+            SessionStatus.NeedsYou => 0,
+            SessionStatus.Working => 1,
+            _ => 2,
+        };
+
+        return list
+            .OrderBy(x => SubRank(x.Info.Status))
+            .ThenByDescending(x => x.ActivityUtc)
+            .Select(x => x.Info)
+            .ToList();
+    }
+
+    private readonly record struct SubagentMeta(
+        string? AgentType,
+        string? Description,
+        string? Model,
+        string? PickedEffortModel,
+        bool? Finished);
+
+    private static SubagentMeta ReadSubagentMeta(string path, out DateTime mtimeUtc)
+    {
+        mtimeUtc = DateTime.MinValue;
+        try
+        {
+            var fi = new FileInfo(path);
+            if (!fi.Exists) return default;
+            mtimeUtc = fi.LastWriteTimeUtc;
+            using var doc = JsonDocument.Parse(File.ReadAllText(path));
+            var r = doc.RootElement;
+            if (r.ValueKind != JsonValueKind.Object) return default;
+            bool? finished = r.TryGetProperty("finished", out var f) && f.ValueKind is JsonValueKind.True or JsonValueKind.False
+                ? f.GetBoolean()
+                : null;
+            return new SubagentMeta(
+                GetString(r, "agentType"),
+                GetString(r, "description"),
+                GetString(r, "model"),
+                GetString(r, "pickedEffortModel"),
+                finished);
+        }
+        catch
+        {
+            return default;
+        }
+    }
+
+    /// <summary>
+    /// Finds active Claude transcripts under <c>~/.claude/projects/*/*.jsonl</c> that have
+    /// no live <c>sessions/&lt;pid&gt;.json</c> registry entry (for example headless
+    /// <c>claude -p</c> runs, detached subagent hosts, or desktop chats whose registry
+    /// entry rotated). Only called by SessionWatcher while a Claude process is running.
+    /// </summary>
+    internal static List<AgentSession> CollectUnregisteredActive(
+        string claudeHome,
+        IReadOnlySet<string> knownSessionIds,
+        IDictionary<string, SpendState> spendCache,
+        DateTime nowUtc)
+    {
+        var results = new List<AgentSession>();
+        try
+        {
+            var projectsRoot = Path.Combine(claudeHome, "projects");
+            if (!Directory.Exists(projectsRoot)) return results;
+
+            foreach (var projectDir in Directory.EnumerateDirectories(projectsRoot))
+            {
+                foreach (var file in Directory.EnumerateFiles(projectDir, "*.jsonl", SearchOption.TopDirectoryOnly))
+                {
+                    try
+                    {
+                        var sid = Path.GetFileNameWithoutExtension(file);
+                        if (string.IsNullOrEmpty(sid) || knownSessionIds.Contains(sid)) continue;
+
+                        var fi = new FileInfo(file);
+                        if (!fi.Exists) continue;
+
+                        // Check whether either the parent file OR its subagents folder was touched recently.
+                        var recentMtime = fi.LastWriteTimeUtc;
+                        var subDir = Path.Combine(projectDir, sid, "subagents");
+                        if (Directory.Exists(subDir))
+                        {
+                            try
+                            {
+                                var subDirWrite = Directory.GetLastWriteTimeUtc(subDir);
+                                if (subDirWrite > recentMtime) recentMtime = subDirWrite;
+                                // Only enumerate individual subagent files if either the parent or the
+                                // subagents folder itself was touched within the last 2 hours; avoids
+                                // stat'ing hundreds of historical subagent transcripts every 2s poll.
+                                if (nowUtc - recentMtime <= TimeSpan.FromHours(2))
+                                {
+                                    foreach (var sf in Directory.EnumerateFiles(subDir, "*.jsonl"))
+                                    {
+                                        var sm = File.GetLastWriteTimeUtc(sf);
+                                        if (sm > recentMtime) recentMtime = sm;
+                                    }
+                                }
+                            }
+                            catch { }
+                        }
+                        if (nowUtc - recentMtime > BusyMax) continue;
+
+                        var events = ReadTailEventsCached(file, fi.LastWriteTimeUtc, fi.Length);
+                        var subagents = CollectSubagents(file, nowUtc, null, out var latestSubUtc);
+                        if (events.Count == 0 && subagents.Count == 0) continue;
+
+                        var turnUtc = LastTurnTimeUtc(events);
+                        if (turnUtc is null && subagents.Count == 0) continue;
+
+                        var activityUtc = turnUtc ?? latestSubUtc;
+                        if (latestSubUtc > activityUtc) activityUtc = latestSubUtc;
+                        if (activityUtc > nowUtc) activityUtc = nowUtc;
+                        var age = nowUtc - activityUtc;
+
+                        var status = events.Count > 0
+                            ? DeriveStatus(events, age, null, null)
+                            : SessionStatus.Finished;
+
+                        int workingSubs = 0;
+                        SubagentInfo? leadSub = null;
+                        foreach (var sa in subagents)
+                        {
+                            if (sa.Status == SessionStatus.NeedsYou)
+                            {
+                                status = SessionStatus.NeedsYou;
+                                leadSub ??= sa;
+                            }
+                            else if (sa.Status == SessionStatus.Working)
+                            {
+                                workingSubs++;
+                                if (status == SessionStatus.Finished) status = SessionStatus.Working;
+                                leadSub ??= sa;
+                            }
+                        }
+
+                        if (status == SessionStatus.Finished && age > IdleKeep) continue;
+                        if (status != SessionStatus.Finished && age > BusyMax) continue;
+
+                        spendCache.TryGetValue(sid, out var prevSpend);
+                        var spend = prevSpend.Offset == fi.Length ? prevSpend : AddSpend(file, prevSpend);
+                        spendCache[sid] = spend;
+
+                        string? tool = null, target = null;
+                        if (status == SessionStatus.Working || (status == SessionStatus.NeedsYou && IsPendingTool(events)))
+                            (tool, target) = LastToolUse(events);
+                        if (target is null && leadSub is not null)
+                        {
+                            target = leadSub.Status == SessionStatus.NeedsYou
+                                ? "Subagent waiting: " + leadSub.Title
+                                : (workingSubs > 1 ? $"{workingSubs} subagents running" : "Subagent: " + leadSub.Title);
+                        }
+
+                        var cwd = ExtractCwd(events) ?? "";
+                        var projectName = !string.IsNullOrWhiteSpace(cwd)
+                            ? ProjectNameOf(cwd)
+                            : Path.GetFileName(projectDir);
+
+                        results.Add(new AgentSession
+                        {
+                            SessionId = sid,
+                            Agent = "claude",
+                            Model = PrettyClaudeModel(LastModel(events), includePrefix: true),
+                            Cwd = cwd,
+                            ProjectName = projectName,
+                            Entrypoint = "",
+                            StartedUtc = fi.CreationTimeUtc,
+                            Pid = 0,
+                            Status = status,
+                            IsThinking = status == SessionStatus.Working && tool is null && leadSub is null,
+                            CurrentTool = tool,
+                            CurrentTarget = target,
+                            LastMessage = Excerpt(LastAssistantText(events), 120),
+                            TokensSpent = spend.Tokens,
+                            LastActivityUtc = activityUtc,
+                            Subagents = subagents,
+                        });
+                    }
+                    catch { /* skip single file error */ }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            AppLog.Write("sessions: unregistered claude scan failed: " + ex.Message);
+        }
+        return results;
+    }
+
+    /// <summary>Model name from the most recent assistant turn (message.model), or null.</summary>
+    internal static string? LastModel(IReadOnlyList<JsonElement> events)
+    {
+        for (int i = events.Count - 1; i >= 0; i--)
+        {
+            if (GetString(events[i], "type") != "assistant") continue;
+            if (events[i].TryGetProperty("message", out var msg) && msg.ValueKind == JsonValueKind.Object)
+            {
+                var m = GetString(msg, "model");
+                if (!string.IsNullOrWhiteSpace(m)) return m;
+            }
+        }
+        return null;
+    }
+
+    /// <summary>Formats raw Claude model ids ("claude-sonnet-5-5-20260101" → "Claude Sonnet 5.5" or "Sonnet 5.5").</summary>
+    internal static string? PrettyClaudeModel(string? raw, bool includePrefix)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        var s = raw.Trim();
+        // Strip trailing 8-digit release date suffix (-20250929)
+        s = System.Text.RegularExpressions.Regex.Replace(s, @"-\d{8}$", "");
+        var lower = s.ToLowerInvariant();
+        if (lower.StartsWith("claude-", StringComparison.Ordinal))
+        {
+            var rest = s[7..]; // e.g. "sonnet-5-5" or "3-7-sonnet"
+            var parts = rest.Split('-', StringSplitOptions.RemoveEmptyEntries);
+            string? family = null;
+            var nums = new List<string>(2);
+            foreach (var p in parts)
+            {
+                if (p.Equals("opus", StringComparison.OrdinalIgnoreCase)
+                    || p.Equals("sonnet", StringComparison.OrdinalIgnoreCase)
+                    || p.Equals("haiku", StringComparison.OrdinalIgnoreCase))
+                    family = char.ToUpperInvariant(p[0]) + p[1..].ToLowerInvariant();
+                else if (p.All(char.IsDigit))
+                    nums.Add(p);
+            }
+            if (family is not null)
+            {
+                var ver = nums.Count > 0 ? " " + string.Join('.', nums) : "";
+                return includePrefix ? $"Claude {family}{ver}" : $"{family}{ver}";
+            }
+        }
+        return s;
+    }
+
+    private static string? ExtractCwd(IReadOnlyList<JsonElement> events)
+    {
+        for (int i = events.Count - 1; i >= 0; i--)
+        {
+            var cwd = GetString(events[i], "cwd");
+            if (!string.IsNullOrWhiteSpace(cwd)) return cwd;
+        }
+        return null;
+    }
+
+    private static string? FirstUserText(IReadOnlyList<JsonElement> events)
+    {
+        foreach (var ev in events)
+        {
+            if (GetString(ev, "type") != "user") continue;
+            if (!ev.TryGetProperty("message", out var msg) || msg.ValueKind != JsonValueKind.Object) continue;
+            if (!msg.TryGetProperty("content", out var content)) continue;
+            if (content.ValueKind == JsonValueKind.String && content.GetString() is { Length: > 0 } str)
+                return str;
+            if (content.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var b in content.EnumerateArray())
+                    if (GetString(b, "type") == "text" && GetString(b, "text") is { Length: > 0 } t)
+                        return t;
+            }
+        }
+        return null;
     }
 
     /// <summary>
@@ -939,6 +1344,9 @@ public static class TranscriptTail
 
             case "Task":
                 return "Running a subagent";
+
+            case "Agent":
+                return description is { Length: > 0 } ? "Subagent: " + Excerpt(description, 42) : "Running a subagent";
 
             case "TodoWrite":
                 return "Updating the plan";

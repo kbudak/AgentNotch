@@ -53,7 +53,7 @@ public static class CursorTail
                     file.Path, file.ProjectSlug, parentInfo.Value.MtimeUtc, parentInfo.Value.Size, tailBytes);
                 if (session is null) { skippedNull++; continue; }
 
-                session = ElevateWithSubagents(file.Path, file.ProjectSlug, session, tailBytes);
+                session = ElevateWithSubagents(file.Path, file.ProjectSlug, session, tailBytes, nowUtc);
                 if (file.ActivityMtimeUtc > session.LastActivityUtc)
                     session.LastActivityUtc = file.ActivityMtimeUtc;
 
@@ -73,12 +73,30 @@ public static class CursorTail
             AppLog.Write("cursor: collect failed: " + ex.Message);
         }
 
-        var merged = sessions
-            .GroupBy(s => string.IsNullOrEmpty(s.Cwd) ? s.SessionId : s.Cwd, StringComparer.OrdinalIgnoreCase)
-            .Select(g => g
+        // Keep all simultaneously active (Working/NeedsYou) chats even in the same project;
+        // only collapse Finished leftovers per cwd so idle history doesn't clutter the list.
+        var merged = new List<AgentSession>(sessions.Count);
+        foreach (var group in sessions.GroupBy(
+                     s => string.IsNullOrEmpty(s.Cwd) ? s.SessionId : s.Cwd,
+                     StringComparer.OrdinalIgnoreCase))
+        {
+            var active = group
+                .Where(s => s.Status is SessionStatus.Working or SessionStatus.NeedsYou)
                 .OrderBy(s => StatusRank(s.Status))
                 .ThenByDescending(s => s.LastActivityUtc)
-                .First())
+                .ToList();
+            if (active.Count > 0)
+            {
+                merged.AddRange(active);
+            }
+            else
+            {
+                var latest = group.OrderByDescending(s => s.LastActivityUtc).FirstOrDefault();
+                if (latest is not null) merged.Add(latest);
+            }
+        }
+
+        merged = merged
             .OrderBy(s => StatusRank(s.Status))
             .ThenByDescending(s => s.LastActivityUtc)
             .ToList();
@@ -118,10 +136,15 @@ public static class CursorTail
 
     /// <summary>
     /// Parent often <c>turn_ended</c> after spawning Task; live work / Allow-Stop
-    /// lives under <c>subagents\</c>. Promote the richer child status onto the parent row.
+    /// lives under <c>subagents\</c>. Populate <see cref="AgentSession.Subagents"/>
+    /// and promote the richer child status onto the parent row.
     /// </summary>
     internal static AgentSession ElevateWithSubagents(
         string parentPath, string projectSlug, AgentSession parent, int tailBytes)
+        => ElevateWithSubagents(parentPath, projectSlug, parent, tailBytes, DateTime.UtcNow);
+
+    internal static AgentSession ElevateWithSubagents(
+        string parentPath, string projectSlug, AgentSession parent, int tailBytes, DateTime nowUtc)
     {
         try
         {
@@ -131,6 +154,9 @@ public static class CursorTail
             if (!Directory.Exists(subDir)) return parent;
 
             var best = parent;
+            DateTime latestActivity = parent.LastActivityUtc;
+            var subItems = new List<(SubagentInfo Info, DateTime ActivityUtc)>();
+
             foreach (var subPath in Directory.EnumerateFiles(subDir, "*.jsonl"))
             {
                 var info = SafeFileInfo(subPath);
@@ -138,13 +164,34 @@ public static class CursorTail
                 var child = CollectOne(subPath, projectSlug, info.Value.MtimeUtc, info.Value.Size, tailBytes);
                 if (child is null) continue;
 
-                if (child.LastActivityUtc > best.LastActivityUtc)
-                    best.LastActivityUtc = child.LastActivityUtc;
+                var childKeep = child.Status is SessionStatus.Working or SessionStatus.NeedsYou
+                    ? WorkingKeep
+                    : IdleKeep;
+                if (nowUtc - child.LastActivityUtc > childKeep) continue;
+
+                var subId = Path.GetFileNameWithoutExtension(subPath);
+                var subTitle = !string.IsNullOrWhiteSpace(child.CurrentTarget)
+                    ? child.CurrentTarget!
+                    : !string.IsNullOrWhiteSpace(child.LastMessage)
+                        ? child.LastMessage!
+                        : subId;
+                subItems.Add((
+                    new SubagentInfo(
+                        Id: subId,
+                        Title: Squash(subTitle, 70),
+                        Agent: "cursor",
+                        Model: child.Model,
+                        Status: child.Status,
+                        StartedUtc: child.StartedUtc),
+                    child.LastActivityUtc));
+
+                if (child.LastActivityUtc > latestActivity)
+                    latestActivity = child.LastActivityUtc;
 
                 if (StatusRank(child.Status) < StatusRank(best.Status)
                     || (child.Status == best.Status
                         && child.Status != SessionStatus.Finished
-                        && child.LastActivityUtc >= best.LastActivityUtc))
+                        && child.LastActivityUtc >= latestActivity))
                 {
                     best = new AgentSession
                     {
@@ -164,12 +211,52 @@ public static class CursorTail
                         LastMessage = child.LastMessage,
                         TokensSpent = parent.TokensSpent,
                         StartedUtc = parent.StartedUtc,
-                        LastActivityUtc = child.LastActivityUtc > parent.LastActivityUtc
-                            ? child.LastActivityUtc
-                            : parent.LastActivityUtc,
+                        LastActivityUtc = latestActivity,
                     };
                 }
             }
+
+            if (subItems.Count == 0) return best;
+
+            var orderedSubs = subItems
+                .OrderBy(x => StatusRank(x.Info.Status))
+                .ThenByDescending(x => x.ActivityUtc)
+                .Select(x => x.Info)
+                .ToList();
+
+            // Always return a fresh AgentSession rather than mutating the cached parent object.
+            if (ReferenceEquals(best, parent))
+            {
+                best = new AgentSession
+                {
+                    SessionId = parent.SessionId,
+                    Agent = parent.Agent,
+                    Host = parent.Host,
+                    HostLabel = parent.HostLabel,
+                    Model = parent.Model,
+                    Usage = parent.Usage,
+                    Cwd = parent.Cwd,
+                    ProjectName = parent.ProjectName,
+                    Entrypoint = parent.Entrypoint,
+                    Pid = parent.Pid,
+                    Status = parent.Status,
+                    IsThinking = parent.IsThinking,
+                    NeedsApproval = parent.NeedsApproval,
+                    CurrentTool = parent.CurrentTool,
+                    CurrentTarget = parent.CurrentTarget,
+                    LastMessage = parent.LastMessage,
+                    TokensSpent = parent.TokensSpent,
+                    StartedUtc = parent.StartedUtc,
+                    LastActivityUtc = latestActivity,
+                    Subagents = orderedSubs,
+                };
+            }
+            else
+            {
+                best.LastActivityUtc = latestActivity;
+                best.Subagents = orderedSubs;
+            }
+
             return best;
         }
         catch (Exception ex)

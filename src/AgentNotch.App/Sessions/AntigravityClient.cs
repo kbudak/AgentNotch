@@ -37,8 +37,11 @@ public sealed class AntigravityClient : IDisposable
     /// <summary>How much of each Antigravity log we read from the end looking for the token.</summary>
     private const int LogTailBytes = 512 * 1024;
 
-    /// <summary>At most this many trajectories are surfaced.</summary>
+    /// <summary>Default cap for unit-tested MapTrajectories.</summary>
     private const int MaxTasks = 4;
+
+    /// <summary>Live cap so parallel chats and subagent hosts aren't dropped.</summary>
+    private const int LiveMaxTasks = 12;
 
     /// <summary>Floor between actual refresh attempts — callers may invoke <see cref="RefreshIfDue"/> freely.</summary>
     private static readonly TimeSpan MinRefreshInterval = TimeSpan.FromSeconds(1.5);
@@ -60,6 +63,9 @@ public sealed class AntigravityClient : IDisposable
 
     /// <summary>Non-working trajectories idle longer than this are leftovers — drop them.</summary>
     private static readonly TimeSpan TaskKeep = TimeSpan.FromMinutes(10);
+
+    /// <summary>Active working trajectories/subagents stay visible up to this long between writes.</summary>
+    private static readonly TimeSpan WorkingKeep = TimeSpan.FromMinutes(45);
 
     // Loopback-only HTTP client: never route 127.0.0.1 RPC calls through a system/env HTTP proxy.
     private static readonly HttpClient Http = new(new SocketsHttpHandler
@@ -168,11 +174,12 @@ public sealed class AntigravityClient : IDisposable
                     rpcConnected = true;
                     _consecutiveRpcFailures = 0;
                     await RefreshQuotasAndConfigsAsync(active.Port, active.Token, active.UseHttps).ConfigureAwait(false);
-                    var tasks = MapTrajectories(okResp, DateTime.UtcNow);
+                    var nowUtc = DateTime.UtcNow;
+                    var tasks = MergeActiveBrainSessions(MapTrajectories(okResp, nowUtc, LiveMaxTasks), nowUtc);
                     if (tasks.Count > 0)
                     {
                         var first = tasks[0];
-                        LogRpcDiagOnce($"antigravity: rpc ok port={active.Port} https={active.UseHttps} token={active.Source} tasks={tasks.Count} first=[proj={first.ProjectName} model={first.Model} tokens={first.TokensSpent} usage={first.Usage.Count}]");
+                        LogRpcDiagOnce($"antigravity: rpc ok port={active.Port} https={active.UseHttps} token={active.Source} tasks={tasks.Count} first=[proj={first.ProjectName} model={first.Model} tokens={first.TokensSpent} usage={first.Usage.Count} subs={first.Subagents.Count}]");
                         _latest = tasks;
                         Refreshed?.Invoke();
                         return;
@@ -206,11 +213,12 @@ public sealed class AntigravityClient : IDisposable
                             _consecutiveRpcFailures = 0;
                             _activeEndpoint = (primary.Token, primary.Source, port, ok.UseHttps);
                             await RefreshQuotasAndConfigsAsync(port, primary.Token, ok.UseHttps).ConfigureAwait(false);
-                            var tasks = MapTrajectories(ok.Response, DateTime.UtcNow);
+                            var nowUtc = DateTime.UtcNow;
+                            var tasks = MergeActiveBrainSessions(MapTrajectories(ok.Response, nowUtc, LiveMaxTasks), nowUtc);
                             if (tasks.Count > 0)
                             {
                                 var first = tasks[0];
-                                LogRpcDiagOnce($"antigravity: rpc ok port={port} https={ok.UseHttps} token={primary.Source} tasks={tasks.Count} first=[proj={first.ProjectName} model={first.Model} tokens={first.TokensSpent} usage={first.Usage.Count}]");
+                                LogRpcDiagOnce($"antigravity: rpc ok port={port} https={ok.UseHttps} token={primary.Source} tasks={tasks.Count} first=[proj={first.ProjectName} model={first.Model} tokens={first.TokensSpent} usage={first.Usage.Count} subs={first.Subagents.Count}]");
                                 _latest = tasks;
                                 Refreshed?.Invoke();
                                 return;
@@ -238,11 +246,12 @@ public sealed class AntigravityClient : IDisposable
                                     _consecutiveRpcFailures = 0;
                                     _activeEndpoint = (cand.Token, cand.Source, port, useHttps);
                                     await RefreshQuotasAndConfigsAsync(port, cand.Token, useHttps).ConfigureAwait(false);
-                                    var tasks = MapTrajectories(okResp, DateTime.UtcNow);
+                                    var nowUtc = DateTime.UtcNow;
+                                    var tasks = MergeActiveBrainSessions(MapTrajectories(okResp, nowUtc, LiveMaxTasks), nowUtc);
                                     if (tasks.Count > 0)
                                     {
                                         var first = tasks[0];
-                                        LogRpcDiagOnce($"antigravity: rpc ok port={port} https={useHttps} token={cand.Source} tasks={tasks.Count} first=[proj={first.ProjectName} model={first.Model} tokens={first.TokensSpent} usage={first.Usage.Count}]");
+                                        LogRpcDiagOnce($"antigravity: rpc ok port={port} https={useHttps} token={cand.Source} tasks={tasks.Count} first=[proj={first.ProjectName} model={first.Model} tokens={first.TokensSpent} usage={first.Usage.Count} subs={first.Subagents.Count}]");
                                         _latest = tasks;
                                         Refreshed?.Invoke();
                                         return;
@@ -288,6 +297,39 @@ public sealed class AntigravityClient : IDisposable
         {
             lock (_gate) { _refreshing = false; }
         }
+    }
+
+    private List<AgentSession> MergeActiveBrainSessions(List<AgentSession> rpcTasks, DateTime nowUtc)
+    {
+        try
+        {
+            var local = CollectFromBrainDir(nowUtc);
+            if (local.Count == 0) return rpcTasks;
+
+            var seenIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var t in rpcTasks)
+            {
+                seenIds.Add(t.SessionId);
+                if (t.SessionId.StartsWith("antigravity:", StringComparison.OrdinalIgnoreCase))
+                    seenIds.Add(t.SessionId["antigravity:".Length..]);
+                foreach (var sa in t.Subagents)
+                    seenIds.Add(sa.Id);
+            }
+
+            foreach (var b in local)
+            {
+                if (b.Status is not (SessionStatus.Working or SessionStatus.NeedsYou)) continue;
+                var rawId = b.SessionId.StartsWith("antigravity:", StringComparison.OrdinalIgnoreCase)
+                    ? b.SessionId["antigravity:".Length..]
+                    : b.SessionId;
+                if (seenIds.Contains(b.SessionId) || seenIds.Contains(rawId)) continue;
+                rpcTasks.Add(b);
+                seenIds.Add(b.SessionId);
+                seenIds.Add(rawId);
+            }
+        }
+        catch { /* never break live RPC results */ }
+        return rpcTasks;
     }
 
     private void PublishLocalSessions()
@@ -1467,6 +1509,20 @@ public sealed class AntigravityClient : IDisposable
                     if (!string.IsNullOrEmpty(path))
                         described = "Editing " + SafeFileName(path);
                 }
+                else if (toolName.Equals("invoke_subagent", StringComparison.OrdinalIgnoreCase))
+                {
+                    var role = UnwrapJsonString(FirstString(toolArgs, "Role", "role", "TypeName", "typeName"));
+                    described = !string.IsNullOrEmpty(role)
+                        ? "Subagent: " + CollapseExcerpt(role, 45)
+                        : "Running a subagent";
+                }
+                else if (toolName.Equals("swarm", StringComparison.OrdinalIgnoreCase))
+                {
+                    var name = UnwrapJsonString(FirstString(toolArgs, "name", "title"));
+                    described = !string.IsNullOrEmpty(name)
+                        ? "Swarm: " + CollapseExcerpt(name, 45)
+                        : "Coordinating swarm";
+                }
                 else if (toolName.Contains("search", StringComparison.OrdinalIgnoreCase)
                          || toolName.Contains("find", StringComparison.OrdinalIgnoreCase))
                 {
@@ -1710,21 +1766,31 @@ public sealed class AntigravityClient : IDisposable
             : 0;
 
     public List<AgentSession> CollectFromBrainDir(DateTime nowUtc)
-        => CollectFromBrainDir(nowUtc, _modelLabels, GetUsageForModel);
+        => CollectFromBrainDir(nowUtc, _modelLabels, GetUsageForModel, LiveMaxTasks);
 
     /// <summary>Fallback: scans recent conversation directories in ~/.gemini/antigravity/brain.</summary>
     public static List<AgentSession> CollectFromBrainDir(
         DateTime nowUtc,
         IReadOnlyDictionary<string, string>? modelLabels = null,
-        Func<string?, IReadOnlyList<UsageWindow>>? usageSelector = null)
+        Func<string?, IReadOnlyList<UsageWindow>>? usageSelector = null,
+        int maxTasks = MaxTasks,
+        string? brainDir = null,
+        string? summariesDbPath = null)
     {
-        var tasks = new List<AgentSession>();
-        if (!Directory.Exists(BrainDir)) return tasks;
+        var entries = new List<MappedTrajectory>();
+        var effectiveBrainDir = string.IsNullOrWhiteSpace(brainDir) ? BrainDir : brainDir!;
+        if (!Directory.Exists(effectiveBrainDir)) return new List<AgentSession>();
+
+        var effectiveDbPath = string.IsNullOrWhiteSpace(summariesDbPath)
+            ? Path.Combine(effectiveBrainDir, "..", "conversation_summaries.db")
+            : summariesDbPath!;
+
+        using var summaries = OpenConversationSummaries(effectiveDbPath);
+        var relations = ReadConversationRelations(summaries);
 
         try
         {
-            using var summaries = OpenConversationSummaries(Path.Combine(BrainDir, "..", "conversation_summaries.db"));
-            var dirs = Directory.GetDirectories(BrainDir);
+            var dirs = Directory.GetDirectories(effectiveBrainDir);
             foreach (var dir in dirs)
             {
                 var dirInfo = new DirectoryInfo(dir);
@@ -1735,14 +1801,16 @@ public sealed class AntigravityClient : IDisposable
                 if (!File.Exists(transcriptPath)) continue;
 
                 var mtimeUtc = File.GetLastWriteTimeUtc(transcriptPath);
-                if (nowUtc - mtimeUtc > TaskKeep) continue;
+                if (nowUtc - mtimeUtc > WorkingKeep) continue;
 
-                var info = InspectTranscript(id);
+                var info = InspectTranscriptFile(transcriptPath);
                 if (info.Status is not { } status) continue;
 
                 var updatedAtUtc = info.TimestampUtc ?? mtimeUtc;
-                if (status != SessionStatus.Working && nowUtc - updatedAtUtc > TaskKeep) continue;
+                var keep = status is SessionStatus.Working or SessionStatus.NeedsYou ? WorkingKeep : TaskKeep;
+                if (nowUtc - updatedAtUtc > keep) continue;
 
+                relations.TryGetValue(id, out var rel);
                 var cwd = ReadWorkspace(summaries, id) ?? info.Cwd ?? "";
                 var projectName = !string.IsNullOrWhiteSpace(cwd)
                     ? ProjectNameOf(cwd)
@@ -1756,7 +1824,7 @@ public sealed class AntigravityClient : IDisposable
                     ? ClaudeUsageClient.RollOver(usage, nowUtc)
                     : Array.Empty<UsageWindow>();
 
-                tasks.Add(new AgentSession
+                var session = new AgentSession
                 {
                     SessionId = "antigravity:" + id,
                     Agent = "antigravity",
@@ -1778,7 +1846,14 @@ public sealed class AntigravityClient : IDisposable
                     LastMessage = info.Message ?? (status == SessionStatus.Working ? "Working…" : "Task complete"),
                     TokensSpent = info.TokensSpent,
                     LastActivityUtc = updatedAtUtc,
-                });
+                };
+
+                string? parentId = !string.IsNullOrWhiteSpace(rel?.ParentConversationId)
+                    && !string.Equals(rel!.ParentConversationId, id, StringComparison.OrdinalIgnoreCase)
+                    ? rel.ParentConversationId
+                    : null;
+
+                entries.Add(new MappedTrajectory(session, id, id, parentId, rel?.AgentName, rel?.Title));
             }
         }
         catch (Exception ex)
@@ -1786,7 +1861,7 @@ public sealed class AntigravityClient : IDisposable
             AppLog.Write("antigravity: brain scan failed: " + ex.Message);
         }
 
-        return tasks.OrderByDescending(t => t.LastActivityUtc).Take(MaxTasks).ToList();
+        return LinkAntigravitySubagents(entries, relations, summaries, effectiveBrainDir, nowUtc, modelLabels, usageSelector, maxTasks);
     }
 
     internal static SqliteConnection? OpenConversationSummaries(string path)
@@ -1881,13 +1956,107 @@ public sealed class AntigravityClient : IDisposable
         return null;
     }
 
+    private sealed record SummaryMeta(
+        string ConversationId,
+        string? ParentConversationId,
+        string? AgentName,
+        string? Title,
+        string? Status,
+        DateTime? LastModifiedUtc);
+
+    private sealed record MappedTrajectory(
+        AgentSession Session,
+        string OwnId,
+        string? MapKey,
+        string? ParentId,
+        string? AgentName,
+        string? SummaryTitle);
+
+    private static Dictionary<string, SummaryMeta> ReadConversationRelations(SqliteConnection? connection)
+    {
+        var map = new Dictionary<string, SummaryMeta>(StringComparer.OrdinalIgnoreCase);
+        if (connection is null) return map;
+        try
+        {
+            using var cmd = connection.CreateCommand();
+            cmd.CommandText =
+                "SELECT conversation_id, parent_conversation_id, agent_name, title, status, last_modified_time " +
+                "FROM conversation_summaries";
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                var id = reader.IsDBNull(0) ? null : reader.GetString(0)?.Trim();
+                if (string.IsNullOrEmpty(id)) continue;
+                var parent = reader.IsDBNull(1) ? null : reader.GetString(1)?.Trim();
+                var agentName = reader.IsDBNull(2) ? null : reader.GetString(2)?.Trim();
+                var title = reader.IsDBNull(3) ? null : reader.GetString(3)?.Trim();
+                var status = reader.IsDBNull(4) ? null : reader.GetString(4)?.Trim();
+                DateTime? lastMod = null;
+                if (!reader.IsDBNull(5))
+                {
+                    var raw = reader.GetValue(5);
+                    if (raw is string s) lastMod = TryParseIsoUtc(s);
+                    else if (raw is long l && l > 0) lastMod = FromEpochNumber(l, DateTime.MinValue);
+                    else if (raw is double d && d > 0) lastMod = FromEpochNumber(d, DateTime.MinValue);
+                    if (lastMod == DateTime.MinValue) lastMod = null;
+                }
+                map[id] = new SummaryMeta(
+                    id,
+                    string.IsNullOrEmpty(parent) ? null : parent,
+                    string.IsNullOrEmpty(agentName) ? null : agentName,
+                    string.IsNullOrEmpty(title) ? null : title,
+                    string.IsNullOrEmpty(status) ? null : status,
+                    lastMod);
+            }
+        }
+        catch (SqliteException)
+        {
+            // Older or minimal unit-test DB schemas may not have parent_conversation_id / agent_name.
+        }
+        return map;
+    }
+
     private static string? ExtractConversationId(JsonElement t)
     {
-        if (FirstString(t, "rootConversationId", "conversationId", "trajectoryId", "trajectory_id", "id") is { } s)
+        if (FirstString(t, "conversationId", "trajectoryId", "trajectory_id", "id") is { } s)
             return s;
         if (t.TryGetProperty("trajectoryMetadata", out var meta) && meta.ValueKind == JsonValueKind.Object)
         {
-            if (FirstString(meta, "rootConversationId", "conversationId", "trajectoryId", "trajectory_id", "id") is { } ms)
+            if (FirstString(meta, "conversationId", "trajectoryId", "trajectory_id", "id") is { } ms)
+                return ms;
+            if (FirstString(meta, "rootConversationId") is { } mr)
+                return mr;
+        }
+        return FirstString(t, "rootConversationId");
+    }
+
+    private static string? ExtractParentConversationId(JsonElement t, string? ownId)
+    {
+        string? candidate = FirstString(t, "parentConversationId", "parent_conversation_id");
+        if (string.IsNullOrEmpty(candidate)
+            && t.TryGetProperty("trajectoryMetadata", out var meta)
+            && meta.ValueKind == JsonValueKind.Object)
+        {
+            candidate = FirstString(meta, "parentConversationId", "parent_conversation_id");
+            if (string.IsNullOrEmpty(candidate))
+                candidate = FirstString(meta, "rootConversationId");
+        }
+        if (string.IsNullOrEmpty(candidate))
+            candidate = FirstString(t, "rootConversationId");
+
+        if (string.IsNullOrWhiteSpace(candidate)) return null;
+        if (!string.IsNullOrEmpty(ownId) && string.Equals(candidate, ownId, StringComparison.OrdinalIgnoreCase))
+            return null;
+        return candidate;
+    }
+
+    private static string? ExtractAgentName(JsonElement t)
+    {
+        if (FirstString(t, "agentName", "agent_name", "subagentName", "role") is { } s)
+            return s;
+        if (t.TryGetProperty("trajectoryMetadata", out var meta) && meta.ValueKind == JsonValueKind.Object)
+        {
+            if (FirstString(meta, "agentName", "agent_name", "subagentName", "role") is { } ms)
                 return ms;
         }
         return null;
@@ -1905,27 +2074,38 @@ public sealed class AntigravityClient : IDisposable
         return readable ? first + "…" : "a command";
     }
 
-    public List<AgentSession> MapTrajectories(JsonElement response, DateTime nowUtc)
-        => MapTrajectories(response, nowUtc, _modelLabels, GetUsageForModel);
+    public List<AgentSession> MapTrajectories(JsonElement response, DateTime nowUtc, int maxTasks = MaxTasks)
+        => MapTrajectories(response, nowUtc, _modelLabels, GetUsageForModel, maxTasks);
 
     /// <summary>
     /// Maps a GetAllCascadeTrajectories response to display sessions — the pure,
     /// unit-tested core. Tolerates any response shape: the trajectory list is the
     /// first array found under trajectories/cascadeTrajectories/summaries/items
     /// (recursively, depth ≤3); items with an unrecognized status are skipped;
-    /// non-working items idle over 10 minutes are dropped; at most 4 returned.
+    /// non-working items idle over 10 minutes are dropped; child trajectories are
+    /// linked onto their parent session as <see cref="AgentSession.Subagents"/>.
     /// </summary>
     public static List<AgentSession> MapTrajectories(
         JsonElement response,
         DateTime nowUtc,
         IReadOnlyDictionary<string, string>? modelLabels = null,
-        Func<string?, IReadOnlyList<UsageWindow>>? usageSelector = null)
+        Func<string?, IReadOnlyList<UsageWindow>>? usageSelector = null,
+        int maxTasks = MaxTasks,
+        string? summariesDbPath = null,
+        string? brainDir = null)
     {
-        var tasks = new List<AgentSession>();
+        var entries = new List<MappedTrajectory>();
+        var effectiveBrainDir = string.IsNullOrWhiteSpace(brainDir) ? BrainDir : brainDir!;
+        var effectiveDbPath = string.IsNullOrWhiteSpace(summariesDbPath)
+            ? Path.Combine(effectiveBrainDir, "..", "conversation_summaries.db")
+            : summariesDbPath!;
+
+        using var summaries = OpenConversationSummaries(effectiveDbPath);
+        var relations = ReadConversationRelations(summaries);
+
         try
         {
-            if (FirstContainer(response, 0) is not { } container) return tasks;
-            using var summaries = OpenConversationSummaries(Path.Combine(BrainDir, "..", "conversation_summaries.db"));
+            if (FirstContainer(response, 0) is not { } container) return new List<AgentSession>();
 
             foreach (var (mapKey, t) in EnumerateItems(container))
             {
@@ -1937,16 +2117,16 @@ public sealed class AntigravityClient : IDisposable
                 // while trajectoryId inside the value can be a separate GUID. Try both, only
                 // matching a disk transcript whose mtime is consistent with this trajectory's time.
                 var convId = ExtractConversationId(t) ?? mapKey;
-                string? transcriptConvId = !string.IsNullOrEmpty(mapKey) && TranscriptMatchesTime(mapKey, rpcUpdatedAtUtc, nowUtc)
+                string? transcriptConvId = !string.IsNullOrEmpty(mapKey) && TranscriptMatchesTime(effectiveBrainDir, mapKey, rpcUpdatedAtUtc, nowUtc)
                     ? mapKey
-                    : (!string.IsNullOrEmpty(convId) && TranscriptMatchesTime(convId, rpcUpdatedAtUtc, nowUtc) ? convId : null);
+                    : (!string.IsNullOrEmpty(convId) && TranscriptMatchesTime(effectiveBrainDir, convId, rpcUpdatedAtUtc, nowUtc) ? convId : null);
 
                 // Skip disk inspection for historical finished trajectories that haven't been
                 // touched in > TaskKeep — avoids reading 80+ old transcripts on startup.
                 if (!rpcWorking && nowUtc - rpcUpdatedAtUtc > TaskKeep)
                 {
                     if (string.IsNullOrEmpty(transcriptConvId)) continue;
-                    var tp = Path.Combine(BrainDir, transcriptConvId, ".system_generated", "logs", "transcript.jsonl");
+                    var tp = Path.Combine(effectiveBrainDir, transcriptConvId, ".system_generated", "logs", "transcript.jsonl");
                     try
                     {
                         var fi = new FileInfo(tp);
@@ -1956,7 +2136,9 @@ public sealed class AntigravityClient : IDisposable
                 }
 
                 var summary = CollapseExcerpt(FirstString(t, SummaryKeys), 100);
-                var transcript = transcriptConvId is not null ? InspectTranscript(transcriptConvId) : default;
+                var transcript = transcriptConvId is not null
+                    ? InspectTranscriptFile(Path.Combine(effectiveBrainDir, transcriptConvId, ".system_generated", "logs", "transcript.jsonl"))
+                    : default;
 
                 SessionStatus? mapped = null;
                 bool rpcNeedsYou = NeedsYouStatus.IsMatch(rawStatus);
@@ -1983,7 +2165,7 @@ public sealed class AntigravityClient : IDisposable
                 if (mapped is not { } status) continue;
 
                 var updatedAtUtc = transcript.TimestampUtc is { } tt && tt > rpcUpdatedAtUtc ? tt : rpcUpdatedAtUtc;
-                if (status != SessionStatus.Working && nowUtc - updatedAtUtc > TaskKeep) continue;
+                if (status != SessionStatus.Working && status != SessionStatus.NeedsYou && nowUtc - updatedAtUtc > TaskKeep) continue;
 
                 var cwd = ExtractCwd(t) ?? ReadWorkspace(summaries, mapKey)
                     ?? (convId != mapKey ? ReadWorkspace(summaries, convId) : null) ?? transcript.Cwd;
@@ -2014,7 +2196,25 @@ public sealed class AntigravityClient : IDisposable
                     ? ClaudeUsageClient.RollOver(usage, nowUtc)
                     : Array.Empty<UsageWindow>();
 
-                tasks.Add(new AgentSession
+                SummaryMeta? rel = null;
+                if (!string.IsNullOrEmpty(mapKey)) relations.TryGetValue(mapKey, out rel);
+                if (rel is null && !string.IsNullOrEmpty(convId)) relations.TryGetValue(convId, out rel);
+                if (rel is null) relations.TryGetValue(id, out rel);
+
+                string? parentId = ExtractParentConversationId(t, id)
+                    ?? (!string.IsNullOrEmpty(mapKey) ? ExtractParentConversationId(t, mapKey) : null)
+                    ?? rel?.ParentConversationId;
+                if (!string.IsNullOrEmpty(parentId)
+                    && (string.Equals(parentId, id, StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(parentId, mapKey, StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(parentId, convId, StringComparison.OrdinalIgnoreCase)))
+                {
+                    parentId = null;
+                }
+
+                string? agentName = ExtractAgentName(t) ?? rel?.AgentName;
+
+                var session = new AgentSession
                 {
                     SessionId = "antigravity:" + id,
                     Agent = "antigravity",
@@ -2036,31 +2236,326 @@ public sealed class AntigravityClient : IDisposable
                     LastMessage = message,
                     TokensSpent = transcript.TokensSpent,
                     LastActivityUtc = updatedAtUtc,
-                });
+                };
+
+                entries.Add(new MappedTrajectory(session, id, mapKey ?? convId, parentId, agentName, summary ?? rel?.Title));
             }
         }
         catch (Exception ex)
         {
             AppLog.Write("antigravity: map failed: " + ex.Message);
         }
+
+        return LinkAntigravitySubagents(entries, relations, summaries, effectiveBrainDir, nowUtc, modelLabels, usageSelector, maxTasks);
+    }
+
+    private static List<AgentSession> LinkAntigravitySubagents(
+        List<MappedTrajectory> entries,
+        Dictionary<string, SummaryMeta> relations,
+        SqliteConnection? summaries,
+        string brainDir,
+        DateTime nowUtc,
+        IReadOnlyDictionary<string, string>? modelLabels,
+        Func<string?, IReadOnlyList<UsageWindow>>? usageSelector,
+        int maxTasks)
+    {
         static int StatusRank(SessionStatus s) => s switch
         {
             SessionStatus.NeedsYou => 0,
             SessionStatus.Working => 1,
             _ => 2,
         };
-        return tasks
+
+        var parents = new List<MappedTrajectory>();
+        var parentByKey = new Dictionary<string, MappedTrajectory>(StringComparer.OrdinalIgnoreCase);
+        var children = new List<MappedTrajectory>();
+
+        foreach (var e in entries)
+        {
+            if (string.IsNullOrEmpty(e.ParentId))
+            {
+                parents.Add(e);
+                parentByKey[e.OwnId] = e;
+                if (!string.IsNullOrEmpty(e.MapKey)) parentByKey[e.MapKey] = e;
+            }
+            else
+            {
+                children.Add(e);
+            }
+        }
+
+        // Build parent lookup across entries + DB relations to resolve multi-hop nesting to root parent.
+        var parentLink = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var kv in relations)
+        {
+            if (!string.IsNullOrEmpty(kv.Value.ParentConversationId))
+                parentLink[kv.Key] = kv.Value.ParentConversationId;
+        }
+        foreach (var c in children)
+        {
+            if (!string.IsNullOrEmpty(c.ParentId))
+            {
+                parentLink[c.OwnId] = c.ParentId;
+                if (!string.IsNullOrEmpty(c.MapKey)) parentLink[c.MapKey] = c.ParentId;
+            }
+        }
+
+        string ResolveRoot(string id)
+        {
+            var cur = id;
+            for (int depth = 0; depth < 8; depth++)
+            {
+                if (!parentLink.TryGetValue(cur, out var p)
+                    || string.IsNullOrEmpty(p)
+                    || string.Equals(p, cur, StringComparison.OrdinalIgnoreCase))
+                    break;
+                cur = p;
+            }
+            return cur;
+        }
+
+        var attachedByParent = new Dictionary<AgentSession, List<(SubagentInfo Info, DateTime ActivityUtc)>>();
+        var seenChildIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        void AttachSubagent(AgentSession parent, SubagentInfo info, DateTime activityUtc)
+        {
+            if (!attachedByParent.TryGetValue(parent, out var list))
+            {
+                list = new List<(SubagentInfo, DateTime)>();
+                attachedByParent[parent] = list;
+            }
+            list.Add((info, activityUtc));
+        }
+
+        static string FormatSubagentTitle(string? agentName, string? title, string? activity, string fallbackId)
+        {
+            var label = !string.IsNullOrWhiteSpace(agentName)
+                ? agentName!.Trim()
+                : !string.IsNullOrWhiteSpace(title)
+                    ? title!.Trim()
+                    : null;
+            var detail = !string.IsNullOrWhiteSpace(activity)
+                && !string.Equals(activity, "Working…", StringComparison.Ordinal)
+                && !string.Equals(activity, "Task complete", StringComparison.Ordinal)
+                ? activity!.Trim()
+                : null;
+
+            if (label is not null && detail is not null
+                && !detail.Equals(label, StringComparison.OrdinalIgnoreCase))
+                return CollapseExcerpt($"{label}: {detail}", 70) ?? label;
+            if (label is not null) return CollapseExcerpt(label, 70) ?? label;
+            if (detail is not null) return CollapseExcerpt(detail, 70) ?? detail;
+            return fallbackId.Length > 10 ? "subagent-" + fallbackId[..8] : "subagent-" + fallbackId;
+        }
+
+        // 1. Attach children that came directly from RPC / brain scan.
+        foreach (var child in children)
+        {
+            seenChildIds.Add(child.OwnId);
+            if (!string.IsNullOrEmpty(child.MapKey)) seenChildIds.Add(child.MapKey);
+
+            var rootId = ResolveRoot(child.ParentId!);
+            MappedTrajectory? parent = null;
+            if (!parentByKey.TryGetValue(rootId, out parent) && !parentByKey.TryGetValue(child.ParentId!, out parent))
+            {
+                // If child is active but parent dropped from RPC/brain window, synthesize parent from DB/brain or show child directly.
+                if (child.Session.Status is SessionStatus.Working or SessionStatus.NeedsYou)
+                {
+                    parent = TrySynthesizeParent(rootId, relations, summaries, brainDir, nowUtc, modelLabels, usageSelector, child.Session);
+                    if (parent is not null)
+                    {
+                        parents.Add(parent);
+                        parentByKey[rootId] = parent;
+                    }
+                    else
+                    {
+                        parents.Add(child);
+                        continue;
+                    }
+                }
+                else
+                {
+                    continue;
+                }
+            }
+
+            var subTitle = FormatSubagentTitle(
+                child.AgentName,
+                child.SummaryTitle,
+                child.Session.CurrentTarget ?? child.Session.LastMessage,
+                child.OwnId);
+            var subInfo = new SubagentInfo(
+                Id: child.OwnId,
+                Title: subTitle,
+                Agent: "antigravity",
+                Model: child.Session.Model,
+                Status: child.Session.Status,
+                StartedUtc: child.Session.StartedUtc);
+            AttachSubagent(parent.Session, subInfo, child.Session.LastActivityUtc);
+        }
+
+        // 2. Also attach any DB-recorded child conversations whose parent is present in our mapped parents
+        //    (catches subagents that GetAllCascadeTrajectories omits).
+        if (parents.Count > 0 && relations.Count > 0)
+        {
+            foreach (var rel in relations.Values)
+            {
+                if (string.IsNullOrEmpty(rel.ParentConversationId)) continue;
+                if (seenChildIds.Contains(rel.ConversationId)) continue;
+
+                var rootId = ResolveRoot(rel.ParentConversationId);
+                if (!parentByKey.TryGetValue(rootId, out var parent)
+                    && !parentByKey.TryGetValue(rel.ParentConversationId, out parent))
+                    continue;
+
+                var rawStatus = (rel.Status ?? "").ToLowerInvariant();
+                bool dbWorking = WorkingStatus.IsMatch(rawStatus);
+                bool dbNeeds = NeedsYouStatus.IsMatch(rawStatus);
+
+                var tp = Path.Combine(brainDir, rel.ConversationId, ".system_generated", "logs", "transcript.jsonl");
+                TranscriptInfo tInfo = default;
+                DateTime? fileMtime = null;
+                try
+                {
+                    var fi = new FileInfo(tp);
+                    if (fi.Exists)
+                    {
+                        fileMtime = fi.LastWriteTimeUtc;
+                        if (fileMtime <= nowUtc.AddMinutes(5) && nowUtc - fileMtime <= WorkingKeep)
+                            tInfo = InspectTranscriptFile(tp);
+                    }
+                }
+                catch { }
+
+                var activityUtc = tInfo.TimestampUtc ?? fileMtime ?? rel.LastModifiedUtc ?? DateTime.MinValue;
+                if (activityUtc == DateTime.MinValue || activityUtc > nowUtc.AddMinutes(5)) continue;
+
+                SessionStatus childStatus = dbNeeds || tInfo.Status == SessionStatus.NeedsYou
+                    ? SessionStatus.NeedsYou
+                    : dbWorking || tInfo.Status == SessionStatus.Working
+                        ? SessionStatus.Working
+                        : SessionStatus.Finished;
+
+                var keep = childStatus is SessionStatus.Working or SessionStatus.NeedsYou ? WorkingKeep : TaskKeep;
+                if (nowUtc - activityUtc > keep) continue;
+
+                var subModel = ResolveModelLabel(tInfo.Model, modelLabels) ?? parent.Session.Model;
+                var subTitle = FormatSubagentTitle(rel.AgentName, rel.Title, tInfo.Target ?? tInfo.Message, rel.ConversationId);
+                var subInfo = new SubagentInfo(
+                    Id: rel.ConversationId,
+                    Title: subTitle,
+                    Agent: "antigravity",
+                    Model: subModel,
+                    Status: childStatus,
+                    StartedUtc: tInfo.StartedUtc ?? activityUtc);
+                AttachSubagent(parent.Session, subInfo, activityUtc);
+                seenChildIds.Add(rel.ConversationId);
+            }
+        }
+
+        // 3. Finalize parents: attach sorted subagents and elevate parent status/activity.
+        var result = new List<AgentSession>(parents.Count);
+        foreach (var p in parents)
+        {
+            var s = p.Session;
+            if (attachedByParent.TryGetValue(s, out var subs) && subs.Count > 0)
+            {
+                var dedup = new Dictionary<string, (SubagentInfo Info, DateTime ActivityUtc)>(StringComparer.OrdinalIgnoreCase);
+                foreach (var item in subs)
+                {
+                    if (!dedup.TryGetValue(item.Info.Id, out var prev) || item.ActivityUtc > prev.ActivityUtc)
+                        dedup[item.Info.Id] = item;
+                }
+
+                var ordered = dedup.Values
+                    .OrderBy(x => StatusRank(x.Info.Status))
+                    .ThenByDescending(x => x.ActivityUtc)
+                    .ToList();
+
+                s.Subagents = ordered.Select(x => x.Info).ToList();
+
+                var newestSubActivity = ordered.Max(x => x.ActivityUtc);
+                if (newestSubActivity > s.LastActivityUtc) s.LastActivityUtc = newestSubActivity;
+
+                var topSub = ordered[0].Info;
+                if (StatusRank(topSub.Status) < StatusRank(s.Status))
+                {
+                    s.Status = topSub.Status;
+                    s.IsThinking = false;
+                    if (string.IsNullOrEmpty(s.CurrentTarget))
+                    {
+                        s.CurrentTarget = "Subagent: " + topSub.Title;
+                        s.LastMessage = s.CurrentTarget;
+                    }
+                }
+            }
+
+            result.Add(s);
+        }
+
+        return result
             .OrderBy(t => StatusRank(t.Status))
             .ThenByDescending(t => t.LastActivityUtc)
-            .Take(MaxTasks)
+            .Take(maxTasks)
             .ToList();
     }
 
-    private static bool TranscriptMatchesTime(string conversationId, DateTime rpcUpdatedAtUtc, DateTime nowUtc)
+    private static MappedTrajectory? TrySynthesizeParent(
+        string parentId,
+        Dictionary<string, SummaryMeta> relations,
+        SqliteConnection? summaries,
+        string brainDir,
+        DateTime nowUtc,
+        IReadOnlyDictionary<string, string>? modelLabels,
+        Func<string?, IReadOnlyList<UsageWindow>>? usageSelector,
+        AgentSession activeChild)
+    {
+        relations.TryGetValue(parentId, out var rel);
+        var tp = Path.Combine(brainDir, parentId, ".system_generated", "logs", "transcript.jsonl");
+        var tInfo = File.Exists(tp) ? InspectTranscriptFile(tp) : default;
+        if (rel is null && tInfo.Status is null && string.IsNullOrEmpty(tInfo.Cwd))
+            return null;
+
+        var cwd = ReadWorkspace(summaries, parentId) ?? tInfo.Cwd ?? activeChild.Cwd ?? "";
+        var projectName = !string.IsNullOrWhiteSpace(cwd)
+            ? ProjectNameOf(cwd)
+            : ReadProjectLabel(summaries, parentId) ?? activeChild.ProjectName;
+        var model = ResolveModelLabel(tInfo.Model, modelLabels) ?? activeChild.Model ?? "Gemini";
+        var usage = usageSelector?.Invoke(model);
+        var rolledUsage = usage is { Count: > 0 }
+            ? ClaudeUsageClient.RollOver(usage, nowUtc)
+            : activeChild.Usage;
+
+        var session = new AgentSession
+        {
+            SessionId = "antigravity:" + parentId,
+            Agent = "antigravity",
+            Host = "antigravity",
+            Model = model,
+            Usage = rolledUsage,
+            HostLabel = "Antigravity",
+            Cwd = cwd,
+            ProjectName = projectName,
+            Entrypoint = "",
+            StartedUtc = tInfo.StartedUtc ?? activeChild.StartedUtc,
+            Pid = 0,
+            Status = activeChild.Status,
+            IsThinking = false,
+            NeedsApproval = activeChild.NeedsApproval,
+            CurrentTool = "invoke_subagent",
+            CurrentTarget = "Running a subagent",
+            LastMessage = rel?.Title ?? activeChild.LastMessage ?? "Running a subagent",
+            TokensSpent = tInfo.TokensSpent,
+            LastActivityUtc = activeChild.LastActivityUtc,
+        };
+        return new MappedTrajectory(session, parentId, parentId, null, null, rel?.Title);
+    }
+
+    private static bool TranscriptMatchesTime(string brainDir, string conversationId, DateTime rpcUpdatedAtUtc, DateTime nowUtc)
     {
         try
         {
-            var fi = new FileInfo(Path.Combine(BrainDir, conversationId, ".system_generated", "logs", "transcript.jsonl"));
+            var fi = new FileInfo(Path.Combine(brainDir, conversationId, ".system_generated", "logs", "transcript.jsonl"));
             if (!fi.Exists) return false;
             // Ignore unrelated transcripts from a different date/clock (e.g. unit tests with fixed timestamps).
             if (fi.LastWriteTimeUtc > nowUtc.AddMinutes(5)) return false;

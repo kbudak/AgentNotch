@@ -6,6 +6,7 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using AgentNotch.App.Diagnostics;
 using AgentNotch.App.Usage;
+using Microsoft.Data.Sqlite;
 
 // Lets the test project call the tailBytes overload and inspect the cache.
 // InternalsVisibleTo is AllowMultiple, so other files declaring it too is fine.
@@ -33,7 +34,7 @@ public static class CodexTail
     public static readonly TimeSpan IdleKeep = TimeSpan.FromMinutes(10);
 
     /// <summary>Only the newest rollout files are considered per poll.</summary>
-    private const int MaxFiles = 20;
+    private const int MaxFiles = 60;
 
     /// <summary>Sanity cap for the backwards-doubling tail window.</summary>
     private const long MaxGrowBytes = 512L * 1024 * 1024;
@@ -71,13 +72,32 @@ public static class CodexTail
     public static List<AgentSession> Collect(string sessionsDir, DateTime nowUtc)
         => Collect(sessionsDir, nowUtc, TailBytes);
 
+    /// <summary>
+    /// Full production collector: tails rollouts, links delegated subagents via both
+    /// <c>session_meta</c> and <c>state_5.sqlite</c> (<c>thread_spawn_edges</c>),
+    /// checks <c>sqlite/codex.db</c> (<c>active_chat_turns</c>) for chat-mode turns,
+    /// elevates parent status when subagents are working, and keeps parallel active
+    /// chats in the same workspace visible.
+    /// </summary>
+    public static List<AgentSession> CollectWithSubagents(string sessionsDir, string? codexHome, DateTime nowUtc)
+    {
+        var raw = CollectInternal(sessionsDir, nowUtc, TailBytes);
+        return LinkSubagentsAndChats(raw, codexHome, nowUtc);
+    }
+
     private static long _lastPruneMs;
     private const long PruneIntervalMs = 60_000;
 
     /// <summary>Testable overload: <paramref name="tailBytes"/> is the initial tail window.</summary>
     internal static List<AgentSession> Collect(string sessionsDir, DateTime nowUtc, int tailBytes)
     {
-        var sessions = new List<AgentSession>();
+        var parsed = CollectInternal(sessionsDir, nowUtc, tailBytes);
+        return LinkSubagentsAndChats(parsed, codexHome: null, nowUtc);
+    }
+
+    private static List<ParsedRollout> CollectInternal(string sessionsDir, DateTime nowUtc, int tailBytes)
+    {
+        var items = new List<ParsedRollout>();
         try
         {
             // Periodically evict cache entries whose rollout file vanished (avoids 300+ File.Exists calls every 2s).
@@ -93,25 +113,61 @@ public static class CodexTail
 
             foreach (var file in ListRecentFiles(sessionsDir))
             {
-                var session = CollectOne(file.Path, file.MtimeUtc, file.Size, tailBytes);
-                if (session is null) continue;
+                var parsed = CollectOneParsed(file.Path, file.MtimeUtc, file.Size, tailBytes);
+                if (parsed is null) continue;
+                var session = parsed.Session;
                 if (nowUtc - session.LastActivityUtc > IdleKeep) continue;
                 var usage = session.Usage.Count > 0 ? session.Usage : _latestUsage;
                 if (usage.Count > 0)
                     session.Usage = ClaudeUsageClient.RollOver(usage, nowUtc);
-                sessions.Add(session);
+                items.Add(parsed);
             }
         }
         catch (Exception ex)
         {
             AppLog.Write("codex: collect failed: " + ex.Message);
         }
-        return sessions.OrderByDescending(s => s.LastActivityUtc).ToList();
+        return items.OrderByDescending(p => p.Session.LastActivityUtc).ToList();
     }
+
+    private static AgentSession CloneSession(AgentSession s) => new()
+    {
+        SessionId = s.SessionId,
+        Agent = s.Agent,
+        Host = s.Host,
+        Model = s.Model,
+        Usage = s.Usage,
+        HostLabel = s.HostLabel,
+        StartedUtc = s.StartedUtc,
+        Cwd = s.Cwd,
+        ProjectName = s.ProjectName,
+        Entrypoint = s.Entrypoint,
+        Pid = s.Pid,
+        Status = s.Status,
+        IsThinking = s.IsThinking,
+        NeedsApproval = s.NeedsApproval,
+        CurrentTool = s.CurrentTool,
+        CurrentTarget = s.CurrentTarget,
+        LastMessage = s.LastMessage,
+        TokensSpent = s.TokensSpent,
+        LastActivityUtc = s.LastActivityUtc,
+        NativeId = s.NativeId,
+        ChildNativeIds = s.ChildNativeIds,
+        Subagents = s.Subagents,
+    };
 
     // ---------- per-file cache ----------
 
-    internal sealed record CacheEntry(DateTime MtimeUtc, long Size, AgentSession? Session);
+    internal sealed record ParsedRollout(
+        AgentSession Session,
+        string ThreadId,
+        string? ParentThreadId,
+        string? AgentLabel);
+
+    internal sealed record CacheEntry(DateTime MtimeUtc, long Size, ParsedRollout? Parsed)
+    {
+        public AgentSession? Session => Parsed?.Session;
+    }
 
     /// <summary>
     /// Full path -> (mtime, size, parsed result). Rollouts only change by
@@ -123,21 +179,24 @@ public static class CodexTail
 
     /// <summary>Parses one rollout file via the cache. Null = not a live user session.</summary>
     internal static AgentSession? CollectOne(string path, DateTime mtimeUtc, long size, int tailBytes)
+        => CollectOneParsed(path, mtimeUtc, size, tailBytes)?.Session;
+
+    private static ParsedRollout? CollectOneParsed(string path, DateTime mtimeUtc, long size, int tailBytes)
     {
         if (Cache.TryGetValue(path, out var hit) && hit.MtimeUtc == mtimeUtc && hit.Size == size)
-            return hit.Session;
+            return hit.Parsed;
 
-        AgentSession? session = null;
+        ParsedRollout? parsed = null;
         try
         {
-            session = Parse(path, mtimeUtc, tailBytes);
+            parsed = Parse(path, mtimeUtc, tailBytes);
         }
         catch (Exception ex)
         {
             AppLog.Write("codex: parse of " + path + " failed: " + ex.Message);
         }
-        Cache[path] = new CacheEntry(mtimeUtc, size, session);
-        return session;
+        Cache[path] = new CacheEntry(mtimeUtc, size, parsed);
+        return parsed;
     }
 
     // ---------- discovery ----------
@@ -269,7 +328,7 @@ public static class CodexTail
     // ---------- rollout parsing ----------
 
     /// <summary>One pass over the tail events -> session snapshot (JS collectOne).</summary>
-    private static AgentSession? Parse(string path, DateTime mtimeUtc, int tailBytes)
+    private static ParsedRollout? Parse(string path, DateTime mtimeUtc, int tailBytes)
     {
         var events = ReadEvents(path, tailBytes);
         if (events.Count == 0) return null;
@@ -277,6 +336,7 @@ public static class CodexTail
         var id = FileId(path);
         string? cwd = null, model = null, threadSource = null;
         string? source = null, originator = null;
+        string? parentThreadId = null, agentNickname = null, agentRole = null;
         string? lastMessage = null, lastTool = null, lastTarget = null;
         JsonElement? stateEvent = null;
         IReadOnlyList<UsageWindow> rateLimits = Array.Empty<UsageWindow>();
@@ -289,15 +349,38 @@ public static class CodexTail
             if (type == "session_meta")
             {
                 id = Keep(Keep(GetString(p, "id"), GetString(p, "session_id")), id)!;
-                cwd = Keep(GetString(p, "cwd"), cwd);
+                cwd = Keep(StripExtendedPrefix(GetString(p, "cwd")), cwd);
                 model = Keep(GetString(p, "model"), model);
                 threadSource = Keep(GetString(p, "thread_source"), threadSource);
                 source = Keep(GetString(p, "source"), source);
                 originator = Keep(GetString(p, "originator"), originator);
+                agentNickname = Keep(GetString(p, "agent_nickname"), agentNickname);
+                agentRole = Keep(GetString(p, "agent_role"), agentRole);
+                parentThreadId = Keep(GetString(p, "parent_thread_id"), parentThreadId);
+
+                // Codex Desktop writes subagent lineage inside payload.source.subagent.thread_spawn
+                if (p.ValueKind == JsonValueKind.Object &&
+                    p.TryGetProperty("source", out var srcObj) &&
+                    srcObj.ValueKind == JsonValueKind.Object &&
+                    srcObj.TryGetProperty("subagent", out var subObj) &&
+                    subObj.ValueKind == JsonValueKind.Object)
+                {
+                    if (subObj.TryGetProperty("thread_spawn", out var spawn) && spawn.ValueKind == JsonValueKind.Object)
+                    {
+                        parentThreadId = Keep(GetString(spawn, "parent_thread_id"), parentThreadId);
+                        agentNickname = Keep(GetString(spawn, "agent_nickname"), agentNickname);
+                        agentRole = Keep(GetString(spawn, "agent_role"), agentRole);
+                    }
+                    else
+                    {
+                        parentThreadId = Keep(GetString(subObj, "parent_thread_id"), parentThreadId);
+                    }
+                    threadSource ??= "subagent";
+                }
             }
             else if (type == "turn_context")
             {
-                cwd = Keep(GetString(p, "cwd"), cwd);
+                cwd = Keep(StripExtendedPrefix(GetString(p, "cwd")), cwd);
                 model = Keep(GetString(p, "model"), model);
             }
             else if (type == "event_msg")
@@ -345,15 +428,11 @@ public static class CodexTail
             }
         }
 
-        // Which threads are real, user-facing tasks:
-        //  * null/empty  -> a plain CLI session (codex_exec)
-        //  * "user"      -> a top-level task
-        //  * "subagent" / "realtime_voice" -> a task delegated from another task or a
-        //    voice chat (Codex Desktop) — these ARE what the user is watching run.
-        // Any other named source (guardian/reviewer/compaction internals) stays hidden.
-        // Same-cwd duplicates (a task plus its reviewer sub-agents) are collapsed later.
+        // Only internal safety-guardian and compaction threads stay hidden; user chats,
+        // subagents, voice, review, automation, and exec threads are all surfaced.
         if (threadSource is { Length: > 0 } ts &&
-            ts is not ("user" or "subagent" or "realtime_voice"))
+            (ts.Equals("guardian", StringComparison.OrdinalIgnoreCase)
+             || ts.Equals("compaction", StringComparison.OrdinalIgnoreCase)))
             return null;
         if (stateEvent is not { } state) return null;
 
@@ -391,9 +470,10 @@ public static class CodexTail
             (source?.Contains("vscode", StringComparison.OrdinalIgnoreCase) ?? false) ||
             (originator?.Contains("vscode", StringComparison.OrdinalIgnoreCase) ?? false);
 
-        return new AgentSession
+        var session = new AgentSession
         {
             SessionId = "codex:" + id,
+            NativeId = id,
             Agent = "codex",
             Host = vscode ? "vscode" : null,
             Model = PrettyModel(model),
@@ -412,6 +492,361 @@ public static class CodexTail
             IsThinking = status == SessionStatus.Working && pending.Count == 0,
             NeedsApproval = status == SessionStatus.NeedsYou && pending.Values.Any(IsApprovalCall),
         };
+
+        var label = FormatAgentLabel(agentNickname, agentRole);
+        return new ParsedRollout(session, id, parentThreadId, label);
+    }
+
+    private static string? FormatAgentLabel(string? nickname, string? role)
+    {
+        var n = nickname?.Trim();
+        var r = role?.Trim();
+        if (!string.IsNullOrEmpty(n) && !string.IsNullOrEmpty(r)) return $"{n} ({r})";
+        if (!string.IsNullOrEmpty(n)) return n;
+        if (!string.IsNullOrEmpty(r)) return r;
+        return null;
+    }
+
+    private static string? StripExtendedPrefix(string? path)
+        => path is not null && path.StartsWith(@"\\?\", StringComparison.Ordinal) ? path[4..] : path;
+
+    private sealed record StateThreadInfo(
+        string Id,
+        string? Title,
+        string? Cwd,
+        string? Model,
+        string? Nickname,
+        string? Role,
+        string? ParentThreadId,
+        DateTime UpdatedUtc);
+
+    internal static List<AgentSession> LinkSubagentsAndChats(
+        List<ParsedRollout> parsed,
+        string? codexHome,
+        DateTime nowUtc)
+    {
+        var stateThreads = new Dictionary<string, StateThreadInfo>(StringComparer.OrdinalIgnoreCase);
+        var spawnParents = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        if (!string.IsNullOrEmpty(codexHome))
+        {
+            ReadStateDb(Path.Combine(codexHome, "state_5.sqlite"), stateThreads, spawnParents);
+        }
+
+        // Index parsed rollouts by thread id so we can attach subagents to their parents.
+        var byId = new Dictionary<string, ParsedRollout>(StringComparer.OrdinalIgnoreCase);
+        foreach (var item in parsed)
+            byId.TryAdd(item.ThreadId, item);
+
+        var parentToChildren = new Dictionary<string, List<ParsedRollout>>(StringComparer.OrdinalIgnoreCase);
+        var attachedItems = new HashSet<ParsedRollout>();
+        var synthesizedParents = new List<ParsedRollout>();
+
+        foreach (var item in parsed)
+        {
+            string? parentId = item.ParentThreadId;
+            if (string.IsNullOrEmpty(parentId) && spawnParents.TryGetValue(item.ThreadId, out var edgeParent))
+                parentId = edgeParent;
+            if (string.IsNullOrEmpty(parentId)
+                && stateThreads.TryGetValue(item.ThreadId, out var st)
+                && !string.IsNullOrEmpty(st.ParentThreadId))
+                parentId = st.ParentThreadId;
+
+            if (string.IsNullOrEmpty(parentId) || string.Equals(parentId, item.ThreadId, StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            // Walk to root parent if nested.
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { item.ThreadId };
+            while (seen.Add(parentId))
+            {
+                string? grand = null;
+                if (byId.TryGetValue(parentId, out var pItem) && !string.IsNullOrEmpty(pItem.ParentThreadId))
+                    grand = pItem.ParentThreadId;
+                else if (spawnParents.TryGetValue(parentId, out var gp))
+                    grand = gp;
+                else if (stateThreads.TryGetValue(parentId, out var pst) && !string.IsNullOrEmpty(pst.ParentThreadId))
+                    grand = pst.ParentThreadId;
+
+                if (string.IsNullOrEmpty(grand)) break;
+                parentId = grand;
+            }
+
+            // Ensure the parent exists in byId — if the parent went idle while its subagent
+            // is still running, synthesize the parent row from state_5.sqlite so the running
+            // subagent stays anchored under its project instead of disappearing.
+            if (!byId.ContainsKey(parentId))
+            {
+                if (stateThreads.TryGetValue(parentId, out var parentInfo))
+                {
+                    var pCwd = parentInfo.Cwd ?? item.Session.Cwd;
+                    var pSession = new AgentSession
+                    {
+                        SessionId = "codex:" + parentId,
+                        NativeId = parentId,
+                        Agent = "codex",
+                        Host = item.Session.Host,
+                        Model = PrettyModel(parentInfo.Model) ?? item.Session.Model,
+                        Usage = item.Session.Usage,
+                        Cwd = pCwd,
+                        ProjectName = string.IsNullOrWhiteSpace(pCwd) ? "Codex" : TranscriptTail.ProjectNameOf(pCwd),
+                        Entrypoint = "",
+                        Pid = 0,
+                        Status = SessionStatus.Finished,
+                        LastMessage = Squash(Keep(parentInfo.Title, "Task complete")!, 100),
+                        StartedUtc = parentInfo.UpdatedUtc != default ? parentInfo.UpdatedUtc : item.Session.StartedUtc,
+                        LastActivityUtc = item.Session.LastActivityUtc,
+                    };
+                    var synth = new ParsedRollout(pSession, parentId, null, null);
+                    byId[parentId] = synth;
+                    synthesizedParents.Add(synth);
+                }
+                else
+                {
+                    // Parent unknown: keep the subagent visible as a top-level row rather than losing it.
+                    continue;
+                }
+            }
+
+            attachedItems.Add(item);
+            if (!parentToChildren.TryGetValue(parentId, out var children))
+            {
+                children = new List<ParsedRollout>();
+                parentToChildren[parentId] = children;
+            }
+            children.Add(item);
+        }
+
+        var topLevel = new List<AgentSession>();
+        foreach (var item in parsed.Concat(synthesizedParents))
+        {
+            if (attachedItems.Contains(item)) continue;
+            var tid = item.ThreadId;
+            var session = item.Session;
+
+            if (parentToChildren.TryGetValue(tid, out var children) && children.Count > 0)
+            {
+                // Clone before mutating so cached AgentSession instances remain immutable.
+                session = CloneSession(session);
+                var subs = new List<(SubagentInfo Info, DateTime ActivityUtc)>(children.Count);
+                int workingCount = 0;
+                SubagentInfo? leadSub = null;
+
+                foreach (var child in children)
+                {
+                    stateThreads.TryGetValue(child.ThreadId, out var cInfo);
+                    var label = child.AgentLabel
+                        ?? FormatAgentLabel(cInfo?.Nickname, cInfo?.Role);
+                    var activity = child.Session.Status == SessionStatus.Working
+                        ? (child.Session.CurrentTarget ?? child.Session.LastMessage)
+                        : null;
+                    var title = !string.IsNullOrEmpty(label) && !string.IsNullOrEmpty(activity)
+                        ? $"{label} — {activity}"
+                        : (label ?? activity ?? child.Session.LastMessage ?? "Subagent");
+
+                    var sub = new SubagentInfo(
+                        child.ThreadId,
+                        Squash(title, 70),
+                        "codex",
+                        child.Session.Model ?? PrettyModel(cInfo?.Model),
+                        child.Session.Status,
+                        child.Session.StartedUtc);
+                    subs.Add((sub, child.Session.LastActivityUtc));
+
+                    if (child.Session.LastActivityUtc > session.LastActivityUtc)
+                        session.LastActivityUtc = child.Session.LastActivityUtc;
+                    if (child.Session.Status == SessionStatus.NeedsYou)
+                    {
+                        session.Status = SessionStatus.NeedsYou;
+                        session.NeedsApproval = session.NeedsApproval || child.Session.NeedsApproval;
+                        leadSub ??= sub;
+                    }
+                    else if (child.Session.Status == SessionStatus.Working)
+                    {
+                        workingCount++;
+                        if (session.Status == SessionStatus.Finished)
+                            session.Status = SessionStatus.Working;
+                        leadSub ??= sub;
+                    }
+                }
+
+                static int SubRank(SessionStatus s) => s switch
+                {
+                    SessionStatus.NeedsYou => 0,
+                    SessionStatus.Working => 1,
+                    _ => 2,
+                };
+
+                session.Subagents = subs
+                    .OrderBy(x => SubRank(x.Info.Status))
+                    .ThenByDescending(x => x.ActivityUtc)
+                    .Select(x => x.Info)
+                    .ToList();
+
+                if (leadSub is not null && string.IsNullOrEmpty(session.CurrentTarget))
+                {
+                    session.CurrentTarget = leadSub.Status == SessionStatus.NeedsYou
+                        ? "Subagent waiting: " + leadSub.Title
+                        : (workingCount > 1 ? $"{workingCount} subagents running" : "Subagent: " + leadSub.Title);
+                }
+            }
+
+            topLevel.Add(session);
+        }
+
+        // Also surface active Codex Desktop / ChatGPT chat turns that aren't in rollouts yet.
+        if (!string.IsNullOrEmpty(codexHome))
+        {
+            var seenIds = new HashSet<string>(byId.Keys, StringComparer.OrdinalIgnoreCase);
+            foreach (var chat in ReadActiveChatTurns(Path.Combine(codexHome, "sqlite", "codex.db"), stateThreads, seenIds, nowUtc))
+            {
+                if (_latestUsage.Count > 0)
+                    chat.Usage = ClaudeUsageClient.RollOver(_latestUsage, nowUtc);
+                topLevel.Add(chat);
+            }
+        }
+
+        return topLevel
+            .OrderByDescending(s => s.LastActivityUtc)
+            .ToList();
+    }
+
+    private static void ReadStateDb(
+        string dbPath,
+        Dictionary<string, StateThreadInfo> threads,
+        Dictionary<string, string> spawnParents)
+    {
+        if (!File.Exists(dbPath)) return;
+        try
+        {
+            using var conn = new SqliteConnection(new SqliteConnectionStringBuilder
+            {
+                DataSource = dbPath,
+                Mode = SqliteOpenMode.ReadOnly,
+                Pooling = false,
+                DefaultTimeout = 1,
+            }.ToString());
+            conn.Open();
+
+            try
+            {
+                using var edgeCmd = conn.CreateCommand();
+                edgeCmd.CommandText = "select parent_thread_id, child_thread_id from thread_spawn_edges";
+                using var er = edgeCmd.ExecuteReader();
+                while (er.Read())
+                {
+                    if (!er.IsDBNull(0) && !er.IsDBNull(1))
+                    {
+                        var parent = er.GetString(0);
+                        var child = er.GetString(1);
+                        if (!string.IsNullOrEmpty(parent) && !string.IsNullOrEmpty(child))
+                            spawnParents[child] = parent;
+                    }
+                }
+            }
+            catch (SqliteException) { }
+
+            try
+            {
+                using var tCmd = conn.CreateCommand();
+                tCmd.CommandText =
+                    "select id, title, cwd, model, agent_nickname, agent_role, attached_thread_parent_id, updated_at " +
+                    "from threads where coalesce(archived, 0) = 0 order by updated_at desc limit 120";
+                using var tr = tCmd.ExecuteReader();
+                while (tr.Read())
+                {
+                    if (tr.IsDBNull(0)) continue;
+                    var id = tr.GetString(0);
+                    var cwd = StripExtendedPrefix(tr.IsDBNull(2) ? null : tr.GetString(2));
+                    DateTime updatedUtc = default;
+                    if (!tr.IsDBNull(7))
+                    {
+                        long ts = tr.GetInt64(7);
+                        try
+                        {
+                            updatedUtc = (ts < 100_000_000_000L
+                                ? DateTimeOffset.FromUnixTimeSeconds(ts)
+                                : DateTimeOffset.FromUnixTimeMilliseconds(ts)).UtcDateTime;
+                        }
+                        catch { }
+                    }
+                    threads[id] = new StateThreadInfo(
+                        id,
+                        tr.IsDBNull(1) ? null : tr.GetString(1),
+                        cwd,
+                        tr.IsDBNull(3) ? null : tr.GetString(3),
+                        tr.IsDBNull(4) ? null : tr.GetString(4),
+                        tr.IsDBNull(5) ? null : tr.GetString(5),
+                        tr.IsDBNull(6) ? null : tr.GetString(6),
+                        updatedUtc);
+                }
+            }
+            catch (SqliteException) { }
+        }
+        catch { /* missing/locked/migrating db is fine */ }
+    }
+
+    private static List<AgentSession> ReadActiveChatTurns(
+        string dbPath,
+        Dictionary<string, StateThreadInfo> stateThreads,
+        HashSet<string> seenIds,
+        DateTime nowUtc)
+    {
+        var chats = new List<AgentSession>();
+        if (!File.Exists(dbPath)) return chats;
+        try
+        {
+            using var conn = new SqliteConnection(new SqliteConnectionStringBuilder
+            {
+                DataSource = dbPath,
+                Mode = SqliteOpenMode.ReadOnly,
+                Pooling = false,
+                DefaultTimeout = 1,
+            }.ToString());
+            conn.Open();
+
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText =
+                "select a.thread_id, a.observed_at_ms, c.display_title, c.cwd " +
+                "from active_chat_turns a " +
+                "left join local_thread_catalog c on c.thread_id = a.thread_id";
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                if (reader.IsDBNull(0)) continue;
+                var tid = reader.GetString(0);
+                if (string.IsNullOrEmpty(tid) || !seenIds.Add(tid)) continue;
+
+                DateTime observedUtc = nowUtc;
+                if (!reader.IsDBNull(1))
+                {
+                    try { observedUtc = DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(1)).UtcDateTime; }
+                    catch { }
+                }
+                if (nowUtc - observedUtc > TimeSpan.FromMinutes(45)) continue;
+
+                stateThreads.TryGetValue(tid, out var st);
+                var title = (!reader.IsDBNull(2) ? reader.GetString(2) : null) ?? st?.Title;
+                var cwd = StripExtendedPrefix((!reader.IsDBNull(3) ? reader.GetString(3) : null) ?? st?.Cwd) ?? "";
+
+                chats.Add(new AgentSession
+                {
+                    SessionId = "codex:" + tid,
+                    NativeId = tid,
+                    Agent = "codex",
+                    Host = null,
+                    Model = PrettyModel(st?.Model),
+                    Cwd = cwd,
+                    ProjectName = string.IsNullOrWhiteSpace(cwd) ? "Codex" : TranscriptTail.ProjectNameOf(cwd),
+                    Status = SessionStatus.Working,
+                    IsThinking = true,
+                    LastMessage = Squash(Keep(title, "Chatting…")!, 100),
+                    StartedUtc = observedUtc,
+                    LastActivityUtc = observedUtc,
+                });
+            }
+        }
+        catch { /* missing table or locked db is fine */ }
+        return chats;
     }
 
     internal static List<UsageWindow> ParseRateLimits(JsonElement tokenCountPayload)

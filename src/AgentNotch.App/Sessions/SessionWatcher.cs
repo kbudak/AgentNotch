@@ -34,6 +34,7 @@ public sealed class SessionWatcher : IDisposable
     private FileSystemWatcher? _codexWatcher;
     private FileSystemWatcher? _cursorWatcher;
     private AntigravityClient? _antigravity;
+    private readonly string _codexHome;
     private readonly string _codexDir;
     private readonly string _cursorProjectsDir;
     private readonly string _openCodeDb;
@@ -70,7 +71,8 @@ public sealed class SessionWatcher : IDisposable
         _claudeHome = _multiSource
             ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".claude")
             : claudeHome!;
-        _codexDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".codex", "sessions");
+        _codexHome = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".codex");
+        _codexDir = Path.Combine(_codexHome, "sessions");
         _cursorProjectsDir = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".cursor", "projects");
         _openCodeDb = OpenCodeStore.DefaultDbPath;
@@ -153,7 +155,7 @@ public sealed class SessionWatcher : IDisposable
                 ? CursorTail.Collect(_cursorProjectsDir, DateTime.UtcNow)
                 : (IReadOnlyList<AgentSession>)Array.Empty<AgentSession>();
             _cursorLatest = cursor;
-            var sig = string.Join("|", cursor.Select(s => $"{s.SessionId}:{s.Status}:{s.LastMessage}"));
+            var sig = T3Signature(cursor);
             if (sig == _cursorSig) return;
             _cursorSig = sig;
             Publish(MergeSources(_lastClaude, DateTime.UtcNow));
@@ -173,8 +175,7 @@ public sealed class SessionWatcher : IDisposable
             var codex = CollectCodex(now);
             _codexLatest = codex;
             _codexInitialized = true;
-            var sig = string.Join("|", codex.Select(s =>
-                $"{s.SessionId}:{s.Status}:{s.IsThinking}:{s.NeedsApproval}:{s.CurrentTool}:{s.CurrentTarget}:{s.LastMessage}"));
+            var sig = T3Signature(codex);
             if (sig == _codexSig) return;
             _codexSig = sig;
             Publish(MergeSources(_lastClaude, now));
@@ -185,18 +186,17 @@ public sealed class SessionWatcher : IDisposable
     private IReadOnlyList<AgentSession> CollectCodex(DateTime now)
     {
         // Same gate the Electron collector used: closing Codex must clear its rows.
-        if (!Interop.ProcessTree.AnyRunning("codex", "chatgpt", "codex-code-mode-host", "OpenAI.Codex", "Codex Desktop", "ChatGPT Desktop"))
+        if (!Interop.ProcessTree.AnyRunning(
+                "codex", "chatgpt", "codex-code-mode-host", "codex-computer-use-swift",
+                "OpenAI.Codex", "Codex Desktop", "ChatGPT Desktop"))
             return Array.Empty<AgentSession>();
 
-        var codex = CodexTail.Collect(_codexDir, now);
-        // A task and its reviewer sub-agents share a cwd and each get their own
-        // rollout; collapse them to one row (the most recently active) so a
-        // single running task doesn't sprout phantom duplicates.
-        codex = codex
-            .GroupBy(s => string.IsNullOrEmpty(s.Cwd) ? s.SessionId : s.Cwd,
-                     StringComparer.OrdinalIgnoreCase)
-            .Select(g => g.OrderByDescending(s => s.LastActivityUtc).First())
-            .ToList();
+        var raw = CodexTail.CollectWithSubagents(_codexDir, _codexHome, now);
+        // Subagents are already nested under their parent thread inside CollectWithSubagents.
+        // Keep ALL simultaneously active (Working/NeedsYou) chats even in the same project,
+        // and only collapse Finished leftovers per cwd.
+        var codex = CollapseIdleDuplicatesByCwd(raw);
+
         // A rollout only says "vscode" (some VS Code fork). Pin down the real
         // editor by walking the running Codex process up to its host window
         // app — the Codex extension is a child of Cursor.exe / Code.exe.
@@ -208,6 +208,41 @@ public sealed class SessionWatcher : IDisposable
             session.HostLabel ??= codexLabel ?? "Codex Desktop";
         }
         return codex;
+    }
+
+    internal static List<AgentSession> CollapseIdleDuplicatesByCwd(IReadOnlyList<AgentSession> sessions)
+    {
+        static int StatusRank(SessionStatus s) => s switch
+        {
+            SessionStatus.NeedsYou => 0,
+            SessionStatus.Working => 1,
+            _ => 2,
+        };
+
+        var result = new List<AgentSession>(sessions.Count);
+        foreach (var group in sessions.GroupBy(
+                     s => string.IsNullOrEmpty(s.Cwd) ? s.SessionId : NormalizePath(s.Cwd),
+                     StringComparer.OrdinalIgnoreCase))
+        {
+            var active = group
+                .Where(s => s.Status is SessionStatus.Working or SessionStatus.NeedsYou)
+                .OrderBy(s => StatusRank(s.Status))
+                .ThenByDescending(s => s.LastActivityUtc)
+                .ToList();
+            if (active.Count > 0)
+            {
+                result.AddRange(active);
+            }
+            else
+            {
+                var latest = group.OrderByDescending(s => s.LastActivityUtc).FirstOrDefault();
+                if (latest is not null) result.Add(latest);
+            }
+        }
+        return result
+            .OrderBy(s => StatusRank(s.Status))
+            .ThenByDescending(s => s.LastActivityUtc)
+            .ToList();
     }
 
     /// <summary>
@@ -225,8 +260,7 @@ public sealed class SessionWatcher : IDisposable
                 ? OpenCodeStore.Collect(_openCodeDb, DateTime.UtcNow)
                 : (IReadOnlyList<AgentSession>)Array.Empty<AgentSession>();
             _openCodeLatest = opencode;
-            var sig = string.Join("|", opencode.Select(s =>
-                $"{s.SessionId}:{s.Status}:{s.IsThinking}:{s.CurrentTool}:{s.CurrentTarget}:{s.LastMessage}"));
+            var sig = T3Signature(opencode);
             if (sig == _openCodeSig) return;
             _openCodeSig = sig;
             Publish(MergeSources(_lastClaude, DateTime.UtcNow));
@@ -326,7 +360,28 @@ public sealed class SessionWatcher : IDisposable
                 // Prefer the editor-hosted session when a project has several open
                 // (only in production; tests inject their own home and no classifier).
                 Func<int, int>? hostPref = _multiSource ? Interop.ProcessTree.SessionHostRank : null;
-                claude = TranscriptTail.BuildSnapshot(_claudeHome, _spend, IsProcessAlive, now, hostPref);
+                var claudeList = TranscriptTail.BuildSnapshot(_claudeHome, _spend, IsProcessAlive, now, hostPref);
+                if (_multiSource && Interop.ProcessTree.AnyRunning("claude", "claude-code", "Claude"))
+                {
+                    var knownIds = new HashSet<string>(
+                        claudeList.Select(s => s.SessionId), StringComparer.OrdinalIgnoreCase);
+                    var knownCwds = new HashSet<string>(
+                        claudeList.Select(s => NormalizePath(s.Cwd)).Where(p => p.Length > 0),
+                        StringComparer.OrdinalIgnoreCase);
+                    var extra = TranscriptTail.CollectUnregisteredActive(_claudeHome, knownIds, _spend, now);
+                    foreach (var ex in extra)
+                    {
+                        bool isActive = ex.Status is SessionStatus.Working or SessionStatus.NeedsYou;
+                        var normCwd = NormalizePath(ex.Cwd);
+                        if (isActive || normCwd.Length == 0 || !knownCwds.Contains(normCwd))
+                        {
+                            claudeList.Add(ex);
+                            knownIds.Add(ex.SessionId);
+                            if (normCwd.Length > 0) knownCwds.Add(normCwd);
+                        }
+                    }
+                }
+                claude = claudeList;
             }
             if (sw.ElapsedMilliseconds > 1500)
                 AppLog.Write($"SessionWatcher: Claude snapshot took {sw.ElapsedMilliseconds} ms");
@@ -498,11 +553,16 @@ public sealed class SessionWatcher : IDisposable
             SessionStatus.Working => 1,
             _ => 2,
         };
-        return merged
+        var ordered = merged
             .OrderBy(s => Rank(s.Status))
             .ThenByDescending(s => s.LastActivityUtc)
-            .Take(10)
             .ToList();
+
+        // Never drop active (Working/NeedsYou) sessions behind a fixed cap; fill remaining slots
+        // with recent Finished sessions up to 20 rows total.
+        var activeCount = ordered.Count(s => s.Status is SessionStatus.Working or SessionStatus.NeedsYou);
+        var limit = Math.Max(20, activeCount);
+        return ordered.Take(limit).ToList();
     }
 
     /// <summary>
@@ -592,7 +652,7 @@ public sealed class SessionWatcher : IDisposable
                             : r.LastMessage,
                         TokensSpent = r.TokensSpent,
                         LastActivityUtc = t3.LastActivityUtc > r.LastActivityUtc ? t3.LastActivityUtc : r.LastActivityUtc,
-                        Subagents = t3.Subagents,
+                        Subagents = MergeSubagents(r.Subagents, t3.Subagents),
                     };
                     result[matchIdx] = enriched;
                 }
@@ -604,6 +664,7 @@ public sealed class SessionWatcher : IDisposable
             else if (agent is "codex" or "antigravity")
             {
                 IReadOnlyList<UsageWindow>? preservedUsage = null;
+                var preservedSubagents = new List<SubagentInfo>();
                 {
                     for (int i = result.Count - 1; i >= 0; i--)
                     {
@@ -615,12 +676,16 @@ public sealed class SessionWatcher : IDisposable
                         {
                             if (preservedUsage is null && r.Usage.Count > 0)
                                 preservedUsage = r.Usage;
+                            if (r.Subagents.Count > 0)
+                                preservedSubagents.AddRange(r.Subagents);
                             result.RemoveAt(i);
                         }
                     }
                 }
                 if (preservedUsage is not null && t3.Usage.Count == 0)
                     t3.Usage = preservedUsage;
+                if (preservedSubagents.Count > 0)
+                    t3.Subagents = MergeSubagents(preservedSubagents, t3.Subagents);
                 result.Add(t3);
             }
             else
@@ -630,6 +695,33 @@ public sealed class SessionWatcher : IDisposable
         }
 
         return result;
+    }
+
+    private static IReadOnlyList<SubagentInfo> MergeSubagents(
+        IReadOnlyList<SubagentInfo> local,
+        IReadOnlyList<SubagentInfo> t3)
+    {
+        if (local.Count == 0) return t3;
+        if (t3.Count == 0) return local;
+
+        static int SubRank(SessionStatus s) => s switch
+        {
+            SessionStatus.NeedsYou => 0,
+            SessionStatus.Working => 1,
+            _ => 2,
+        };
+
+        var byId = new Dictionary<string, SubagentInfo>(StringComparer.OrdinalIgnoreCase);
+        foreach (var s in local) byId[s.Id] = s;
+        foreach (var s in t3)
+        {
+            if (!byId.TryGetValue(s.Id, out var prev) || SubRank(s.Status) <= SubRank(prev.Status))
+                byId[s.Id] = s;
+        }
+        return byId.Values
+            .OrderBy(s => SubRank(s.Status))
+            .ThenByDescending(s => s.StartedUtc)
+            .ToList();
     }
 
     private static string NormalizePath(string? path)
