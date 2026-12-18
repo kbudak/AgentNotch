@@ -521,4 +521,436 @@ public sealed class SubagentDetectionTests : IDisposable
         vm.UpdateSessions(new[] { sNoSubs });
         Assert.False(vm.HasLeadSubagents);
     }
+
+    // ---------- Background Commands ----------
+
+    [Fact]
+    public void Claude_RunningBackgroundBash_ElevatesFinishedParent_AndClearsOnCompletion()
+    {
+        var home = Path.Combine(_dir, "claude-bg-bash");
+        var sessionsDir = Path.Combine(home, "sessions");
+        var projDir = Path.Combine(home, "projects", "c--work-characters");
+        var sid = "bg-session-1";
+        Directory.CreateDirectory(sessionsDir);
+        Directory.CreateDirectory(projDir);
+
+        var now = new DateTime(2026, 12, 18, 18, 12, 0, DateTimeKind.Utc);
+        var procStart = now.AddHours(-1);
+        var bgStart = now.AddMinutes(-4);
+        var endTurn = now.AddMinutes(-3).AddSeconds(-55);
+
+        File.WriteAllText(Path.Combine(sessionsDir, "37236.json"), JsonSerializer.Serialize(new
+        {
+            pid = 37236,
+            sessionId = sid,
+            cwd = @"C:\Users\kaan_\Downloads\Characters",
+            entrypoint = "claude-desktop",
+            procStart = procStart.ToFileTimeUtc().ToString(),
+            status = "idle",
+            statusUpdatedAt = new DateTimeOffset(endTurn).ToUnixTimeMilliseconds(),
+        }));
+
+        var transcript = Path.Combine(projDir, sid + ".jsonl");
+        File.WriteAllLines(transcript, new[]
+        {
+            JsonSerializer.Serialize(new
+            {
+                type = "assistant",
+                timestamp = bgStart.AddSeconds(-2).ToString("O"),
+                message = new
+                {
+                    model = "claude-opus-5-5",
+                    stop_reason = "tool_use",
+                    content = new object[]
+                    {
+                        new
+                        {
+                            type = "tool_use",
+                            id = "toolu_bg1",
+                            name = "Bash",
+                            input = new
+                            {
+                                command = "Unity.exe -batchmode -runTests",
+                                description = "Final full EditMode and PlayMode run",
+                                run_in_background = true,
+                            },
+                        },
+                    },
+                },
+            }),
+            JsonSerializer.Serialize(new
+            {
+                type = "user",
+                timestamp = bgStart.ToString("O"),
+                message = new
+                {
+                    role = "user",
+                    content = new object[]
+                    {
+                        new
+                        {
+                            type = "tool_result",
+                            tool_use_id = "toolu_bg1",
+                            content = "Command running in background with ID: be7cgaula.",
+                        },
+                    },
+                },
+                toolUseResult = new
+                {
+                    backgroundTaskId = "be7cgaula",
+                    backgroundOutputPath = Path.Combine(_dir, "nonexistent.output"),
+                },
+            }),
+            JsonSerializer.Serialize(new
+            {
+                type = "assistant",
+                timestamp = endTurn.ToString("O"),
+                message = new
+                {
+                    model = "claude-opus-5-5",
+                    stop_reason = "end_turn",
+                    content = new object[]
+                    {
+                        new { type = "text", text = "Son tam test koşusu arka planda başladı." },
+                    },
+                },
+            }),
+        });
+        File.SetLastWriteTimeUtc(transcript, endTurn);
+
+        var spend = new Dictionary<string, TranscriptTail.SpendState>(StringComparer.OrdinalIgnoreCase);
+        var running = Assert.Single(TranscriptTail.BuildSnapshot(home, spend, _ => true, now));
+
+        Assert.Equal(SessionStatus.Working, running.Status);
+        Assert.False(running.IsThinking);
+        Assert.Equal("Background cmd: Final full EditMode and PlayMode run", running.CurrentTarget);
+        var bg = Assert.Single(running.Subagents);
+        Assert.Equal("be7cgaula", bg.Id);
+        Assert.Equal("Final full EditMode and PlayMode run", bg.Title);
+        Assert.Equal("bg-cmd", bg.Agent);
+        Assert.Equal(SessionStatus.Working, bg.Status);
+
+        // Now append the completion <task-notification> and verify parent returns to Finished.
+        var doneTime = now.AddSeconds(30);
+        File.AppendAllText(transcript, JsonSerializer.Serialize(new
+        {
+            type = "queue-operation",
+            operation = "enqueue",
+            timestamp = doneTime.ToString("O"),
+            content = "<task-notification>\n<task-id>be7cgaula</task-id>\n<status>completed</status>\n<summary>Background command completed</summary>\n</task-notification>",
+        }) + "\n");
+        File.SetLastWriteTimeUtc(transcript, doneTime);
+
+        var finished = Assert.Single(TranscriptTail.BuildSnapshot(home, spend, _ => true, doneTime.AddSeconds(5)));
+        Assert.Equal(SessionStatus.Finished, finished.Status);
+        var bgDone = Assert.Single(finished.Subagents);
+        Assert.Equal("be7cgaula", bgDone.Id);
+        Assert.Equal(SessionStatus.Finished, bgDone.Status);
+    }
+
+    [Fact]
+    public void Claude_MonitorExpiry_TaskStop_AndProcStartGuard_PreventStaleBackgroundTasks()
+    {
+        var home = Path.Combine(_dir, "claude-bg-guards");
+        var sessionsDir = Path.Combine(home, "sessions");
+        var projDir = Path.Combine(home, "projects", "c--work-guards");
+        var sid = "guard-session-1";
+        Directory.CreateDirectory(sessionsDir);
+        Directory.CreateDirectory(projDir);
+
+        var now = new DateTime(2026, 12, 18, 18, 0, 0, DateTimeKind.Utc);
+        var procStart = now.AddMinutes(-30);
+
+        File.WriteAllText(Path.Combine(sessionsDir, "5555.json"), JsonSerializer.Serialize(new
+        {
+            pid = 5555,
+            sessionId = sid,
+            cwd = @"C:\work\guards",
+            procStart = procStart.ToFileTimeUtc().ToString(),
+            status = "idle",
+            statusUpdatedAt = new DateTimeOffset(now.AddMinutes(-1)).ToUnixTimeMilliseconds(),
+        }));
+
+        var transcript = Path.Combine(projDir, sid + ".jsonl");
+        File.WriteAllLines(transcript, new[]
+        {
+            // 1. Old background task started BEFORE procStart (dead previous process) -> must be ignored.
+            JsonSerializer.Serialize(new
+            {
+                type = "user",
+                timestamp = procStart.AddMinutes(-10).ToString("O"),
+                message = new { role = "user", content = new object[] { new { type = "tool_result", tool_use_id = "tu-old", content = "Command running in background with ID: b_old_proc." } } },
+                toolUseResult = new { backgroundTaskId = "b_old_proc" },
+            }),
+            // 2. Monitor started after procStart and later expired via [Monitor expired ...].
+            JsonSerializer.Serialize(new
+            {
+                type = "assistant",
+                timestamp = now.AddMinutes(-25).ToString("O"),
+                message = new
+                {
+                    content = new object[]
+                    {
+                        new { type = "tool_use", id = "tu-mon", name = "Monitor", input = new { description = "watch renders", command = "tail -f x" } },
+                    },
+                },
+            }),
+            JsonSerializer.Serialize(new
+            {
+                type = "user",
+                timestamp = now.AddMinutes(-25).ToString("O"),
+                message = new { role = "user", content = new object[] { new { type = "tool_result", tool_use_id = "tu-mon", content = "Monitor started (task b_mon1, expires in 20m)" } } },
+                toolUseResult = new { taskId = "b_mon1", timeoutMs = 1200000 },
+            }),
+            JsonSerializer.Serialize(new
+            {
+                type = "queue-operation",
+                operation = "enqueue",
+                timestamp = now.AddMinutes(-15).ToString("O"),
+                content = "<task-notification>\n<task-id>b_mon1</task-id>\n<event>[Monitor expired after 20m]</event>\n</task-notification>",
+            }),
+            // 3. Background command explicitly stopped via TaskStop.
+            JsonSerializer.Serialize(new
+            {
+                type = "user",
+                timestamp = now.AddMinutes(-20).ToString("O"),
+                message = new { role = "user", content = new object[] { new { type = "tool_result", tool_use_id = "tu-stop", content = "Command running in background with ID: b_stopped." } } },
+                toolUseResult = new { backgroundTaskId = "b_stopped" },
+            }),
+            JsonSerializer.Serialize(new
+            {
+                type = "assistant",
+                timestamp = now.AddMinutes(-15).ToString("O"),
+                message = new
+                {
+                    content = new object[]
+                    {
+                        new { type = "tool_use", id = "tu-kill", name = "TaskStop", input = new { task_id = "b_stopped" } },
+                    },
+                },
+            }),
+            JsonSerializer.Serialize(new
+            {
+                type = "assistant",
+                timestamp = now.AddMinutes(-1).ToString("O"),
+                message = new { stop_reason = "end_turn", content = new object[] { new { type = "text", text = "All clean." } } },
+            }),
+        });
+        File.SetLastWriteTimeUtc(transcript, now.AddMinutes(-1));
+
+        var spend = new Dictionary<string, TranscriptTail.SpendState>(StringComparer.OrdinalIgnoreCase);
+        var session = Assert.Single(TranscriptTail.BuildSnapshot(home, spend, _ => true, now));
+        Assert.Equal(SessionStatus.Finished, session.Status);
+        Assert.Empty(session.Subagents);
+    }
+
+    [Fact]
+    public void Antigravity_RunningBackgroundCommand_ElevatesFinishedSession_AndClearsOnFinish()
+    {
+        var antiRoot = Path.Combine(_dir, "ag-bg");
+        var convId = "conv-bg-1";
+        var logDir = Path.Combine(antiRoot, "brain", convId, ".system_generated", "logs");
+        Directory.CreateDirectory(logDir);
+
+        var now = DateTime.UtcNow;
+        var tp = Path.Combine(logDir, "transcript.jsonl");
+        File.WriteAllLines(tp, new[]
+        {
+            JsonSerializer.Serialize(new
+            {
+                type = "PLANNER_RESPONSE",
+                created_at = now.AddSeconds(-30).ToString("O"),
+                tool_calls = new object[]
+                {
+                    new { name = "run_command", args = new { CommandLine = "dotnet test", toolSummary = "Run unit tests" } },
+                },
+            }),
+            JsonSerializer.Serialize(new
+            {
+                type = "GENERIC",
+                created_at = now.AddSeconds(-25).ToString("O"),
+                content = $"Tool is running as a background task with task id: {convId}/task-77\nTask Description: dotnet test full suite",
+            }),
+            JsonSerializer.Serialize(new
+            {
+                type = "PLANNER_RESPONSE",
+                created_at = now.AddSeconds(-20).ToString("O"),
+                content = "Tests are running in the background.",
+            }),
+        });
+        File.SetLastWriteTimeUtc(tp, now.AddSeconds(-20));
+
+        var running = Assert.Single(AntigravityClient.CollectFromBrainDir(now, brainDir: Path.Combine(antiRoot, "brain")));
+        Assert.Equal(SessionStatus.Working, running.Status);
+        Assert.Equal("Background cmd: dotnet test full suite", running.CurrentTarget);
+        var bg = Assert.Single(running.Subagents);
+        Assert.Equal("bg-cmd", bg.Agent);
+        Assert.Equal(SessionStatus.Working, bg.Status);
+
+        // Append completion SYSTEM_MESSAGE and verify it returns to Finished.
+        File.AppendAllText(tp, JsonSerializer.Serialize(new
+        {
+            type = "SYSTEM_MESSAGE",
+            created_at = now.AddSeconds(-5).ToString("O"),
+            content = $"Task id \"{convId}/task-77\" finished with result:\nCommand exited with code 0.",
+        }) + "\n" + JsonSerializer.Serialize(new
+        {
+            type = "PLANNER_RESPONSE",
+            created_at = now.AddSeconds(-2).ToString("O"),
+            content = "All tests passed.",
+        }) + "\n");
+        File.SetLastWriteTimeUtc(tp, now.AddSeconds(-2));
+
+        var finished = Assert.Single(AntigravityClient.CollectFromBrainDir(now, brainDir: Path.Combine(antiRoot, "brain")));
+        Assert.Equal(SessionStatus.Finished, finished.Status);
+        Assert.Empty(finished.Subagents);
+    }
+
+    [Fact]
+    public void Codex_BackgroundExecCommand_ElevatesFinishedRollout_AndClearsOnExit()
+    {
+        var sessionsDir = Path.Combine(_dir, "codex-bg", "2026", "12", "18");
+        Directory.CreateDirectory(sessionsDir);
+        var now = DateTime.UtcNow;
+
+        var rollout = Path.Combine(sessionsDir, "rollout-2026-12-18T18-00-00-bg1.jsonl");
+        File.WriteAllLines(rollout, new[]
+        {
+            JsonSerializer.Serialize(new { timestamp = now.AddSeconds(-40).ToString("O"), type = "session_meta", payload = new { id = "bg1", cwd = @"C:\work\app", source = "cli" } }),
+            JsonSerializer.Serialize(new { timestamp = now.AddSeconds(-35).ToString("O"), type = "event_msg", payload = new { type = "task_started" } }),
+            JsonSerializer.Serialize(new { timestamp = now.AddSeconds(-30).ToString("O"), type = "response_item", payload = new { type = "function_call", name = "exec_command", call_id = "c1", arguments = "{\"cmd\":\"npm run test:e2e\"}" } }),
+            JsonSerializer.Serialize(new { timestamp = now.AddSeconds(-25).ToString("O"), type = "response_item", payload = new { type = "function_call_output", call_id = "c1", output = "Process running with session ID 35834\nOutput:\nStarting..." } }),
+            JsonSerializer.Serialize(new { timestamp = now.AddSeconds(-20).ToString("O"), type = "event_msg", payload = new { type = "task_complete", last_agent_message = "E2E running in background." } }),
+        });
+        File.SetLastWriteTimeUtc(rollout, now.AddSeconds(-20));
+
+        var running = Assert.Single(CodexTail.Collect(Path.Combine(_dir, "codex-bg"), now));
+        Assert.Equal(SessionStatus.Working, running.Status);
+        Assert.False(running.IsThinking);
+        Assert.Equal("Background cmd: npm run test:e2e", running.CurrentTarget);
+        var bg = Assert.Single(running.Subagents);
+        Assert.Equal("bg:35834", bg.Id);
+        Assert.Equal("bg-cmd", bg.Agent);
+        Assert.Equal(SessionStatus.Working, bg.Status);
+
+        // Append write_stdin exit and verify it returns to Finished.
+        File.AppendAllLines(rollout, new[]
+        {
+            JsonSerializer.Serialize(new { timestamp = now.AddSeconds(-10).ToString("O"), type = "response_item", payload = new { type = "function_call", name = "write_stdin", call_id = "c2", arguments = "{\"session_id\":35834}" } }),
+            JsonSerializer.Serialize(new { timestamp = now.AddSeconds(-8).ToString("O"), type = "response_item", payload = new { type = "function_call_output", call_id = "c2", output = "Process exited with code 0" } }),
+            JsonSerializer.Serialize(new { timestamp = now.AddSeconds(-5).ToString("O"), type = "event_msg", payload = new { type = "task_complete", last_agent_message = "All green." } }),
+        });
+        File.SetLastWriteTimeUtc(rollout, now.AddSeconds(-5));
+
+        var finished = Assert.Single(CodexTail.Collect(Path.Combine(_dir, "codex-bg"), now));
+        Assert.Equal(SessionStatus.Finished, finished.Status);
+        Assert.Empty(finished.Subagents);
+    }
+
+    [Fact]
+    public void SubagentModelOrAgentConverter_FormatsBackgroundCommandBadges()
+    {
+        var conv = new AgentNotch.App.UI.SubagentModelOrAgentConverter();
+        var workingBg = new SubagentInfo("b1", "Run tests", "bg-cmd", null, SessionStatus.Working, DateTime.UtcNow.AddMinutes(-4).AddSeconds(-10));
+        var finishedBg = new SubagentInfo("b2", "Run tests", "bg-cmd", null, SessionStatus.Finished, DateTime.UtcNow.AddMinutes(-4));
+        var monitorBg = new SubagentInfo("b3", "Watch log", "bg-monitor", null, SessionStatus.Working, DateTime.UtcNow.AddSeconds(-15));
+
+        Assert.Equal("bg cmd · 4m", conv.Convert(workingBg, typeof(string), null, System.Globalization.CultureInfo.InvariantCulture));
+        Assert.Equal("bg cmd", conv.Convert(finishedBg, typeof(string), null, System.Globalization.CultureInfo.InvariantCulture));
+        Assert.Equal("monitor", conv.Convert(monitorBg, typeof(string), null, System.Globalization.CultureInfo.InvariantCulture));
+    }
+
+    // ---------- Deduplication regressions ----------
+
+    [Fact]
+    public void Antigravity_MergeActiveBrainSessions_DoesNotDuplicateSameConversationWithDifferentTrajectoryId()
+    {
+        var antiRoot = Path.Combine(_dir, "ag-dedup");
+        var brainDir = Path.Combine(antiRoot, "brain");
+        var convId = "22806aee-9ea6-4d98-9012-c2ad5b64a436";
+        var trajId = "5d237d2b-8314-4f79-93c1-77a38fd2cbef";
+        var logDir = Path.Combine(brainDir, convId, ".system_generated", "logs");
+        Directory.CreateDirectory(logDir);
+
+        var now = DateTime.UtcNow;
+        var tp = Path.Combine(logDir, "transcript.jsonl");
+        File.WriteAllLines(tp, new[]
+        {
+            JsonSerializer.Serialize(new
+            {
+                type = "PLANNER_RESPONSE",
+                created_at = now.AddSeconds(-5).ToString("O"),
+                tool_calls = new object[]
+                {
+                    new { name = "run_command", args = new { CommandLine = "@'\nprint(1)\n'@ | python -", toolSummary = "Inspect workspace" } },
+                },
+            }),
+        });
+        File.SetLastWriteTimeUtc(tp, now.AddSeconds(-5));
+
+        var rpcJson = JsonSerializer.Serialize(new
+        {
+            trajectorySummaries = new Dictionary<string, object>
+            {
+                [convId] = new
+                {
+                    trajectoryId = trajId,
+                    status = "CASCADE_RUN_STATUS_RUNNING",
+                    summary = "Test session",
+                    cwd = @"C:\work\AgentNotch",
+                    lastModifiedTime = now.AddSeconds(-3).ToString("O"),
+                },
+            },
+        });
+        using var doc = JsonDocument.Parse(rpcJson);
+
+        var rpc = AntigravityClient.MapTrajectories(doc.RootElement, now, maxTasks: 12, brainDir: brainDir);
+        var local = AntigravityClient.CollectFromBrainDir(now, brainDir: brainDir);
+        var merged = AntigravityClient.MergeActiveBrainSessions(rpc, local);
+
+        var single = Assert.Single(merged);
+        Assert.Equal("antigravity:" + trajId, single.SessionId);
+        Assert.Equal(convId, single.NativeId);
+        Assert.Equal("Inspect workspace", single.CurrentTarget);
+    }
+
+    [Fact]
+    public void Claude_RotatedTranscript_RecordsNativeId_PreventingUnregisteredDuplicate()
+    {
+        var home = Path.Combine(_dir, "claude-rotated");
+        var sessionsDir = Path.Combine(home, "sessions");
+        var projDir = Path.Combine(home, "projects", "C--work-demo");
+        Directory.CreateDirectory(sessionsDir);
+        Directory.CreateDirectory(projDir);
+
+        var now = new DateTime(2026, 12, 18, 18, 30, 0, DateTimeKind.Utc);
+        File.WriteAllText(Path.Combine(sessionsDir, "7777.json"), JsonSerializer.Serialize(new
+        {
+            pid = 7777,
+            sessionId = "old-session-id",
+            cwd = @"C:\work\demo",
+            status = "busy",
+            statusUpdatedAt = new DateTimeOffset(now.AddSeconds(-5)).ToUnixTimeMilliseconds(),
+        }));
+
+        var rotated = Path.Combine(projDir, "rotated-session-id.jsonl");
+        File.WriteAllText(rotated, JsonSerializer.Serialize(new
+        {
+            type = "user",
+            cwd = @"C:\work\demo",
+            timestamp = now.AddSeconds(-5).ToString("O"),
+            message = new { role = "user", content = "Keep working" },
+        }) + "\n");
+        File.SetLastWriteTimeUtc(rotated, now.AddSeconds(-5));
+
+        var spend = new Dictionary<string, TranscriptTail.SpendState>(StringComparer.OrdinalIgnoreCase);
+        var built = TranscriptTail.BuildSnapshot(home, spend, _ => true, now);
+        var regRow = Assert.Single(built);
+        Assert.Equal("old-session-id", regRow.SessionId);
+        Assert.Equal("rotated-session-id", regRow.NativeId);
+
+        var knownIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { regRow.SessionId, regRow.NativeId! };
+        var extra = TranscriptTail.CollectUnregisteredActive(home, knownIds, spend, now);
+        Assert.Empty(extra);
+    }
 }

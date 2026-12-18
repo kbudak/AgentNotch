@@ -363,8 +363,12 @@ public sealed class SessionWatcher : IDisposable
                 var claudeList = TranscriptTail.BuildSnapshot(_claudeHome, _spend, IsProcessAlive, now, hostPref);
                 if (_multiSource && Interop.ProcessTree.AnyRunning("claude", "claude-code", "Claude"))
                 {
-                    var knownIds = new HashSet<string>(
-                        claudeList.Select(s => s.SessionId), StringComparer.OrdinalIgnoreCase);
+                    var knownIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (var s in claudeList)
+                    {
+                        if (!string.IsNullOrEmpty(s.SessionId)) knownIds.Add(s.SessionId);
+                        if (!string.IsNullOrEmpty(s.NativeId)) knownIds.Add(s.NativeId);
+                    }
                     var knownCwds = new HashSet<string>(
                         claudeList.Select(s => NormalizePath(s.Cwd)).Where(p => p.Length > 0),
                         StringComparer.OrdinalIgnoreCase);

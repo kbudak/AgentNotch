@@ -819,12 +819,16 @@ public sealed class SubagentStatusBrushConverter : IValueConverter
         => Binding.DoNothing;
 }
 
-/// <summary>SubagentInfo → model name when known, else readable agent brand.</summary>
+/// <summary>SubagentInfo → model name when known, else readable agent brand or background command badge.</summary>
 public sealed class SubagentModelOrAgentConverter : IValueConverter
 {
     public object Convert(object? value, Type targetType, object? parameter, CultureInfo culture)
     {
         if (value is not SubagentInfo s) return "";
+        if (string.Equals(s.Agent, "bg-cmd", StringComparison.OrdinalIgnoreCase))
+            return FormatBgBadge("bg cmd", s);
+        if (string.Equals(s.Agent, "bg-monitor", StringComparison.OrdinalIgnoreCase))
+            return FormatBgBadge("monitor", s);
         if (!string.IsNullOrWhiteSpace(s.Model)) return s.Model;
         return s.Agent?.Trim().ToLowerInvariant() switch
         {
@@ -835,6 +839,19 @@ public sealed class SubagentModelOrAgentConverter : IValueConverter
             "opencode" => "OpenCode",
             _ => s.Agent ?? "",
         };
+    }
+
+    private static string FormatBgBadge(string label, SubagentInfo s)
+    {
+        if (s.Status == SessionStatus.Working && s.StartedUtc != default)
+        {
+            var elapsed = DateTime.UtcNow - s.StartedUtc;
+            if (elapsed >= TimeSpan.FromHours(1))
+                return $"{label} · {(int)elapsed.TotalHours}h {elapsed.Minutes}m";
+            if (elapsed >= TimeSpan.FromMinutes(1))
+                return $"{label} · {(int)elapsed.TotalMinutes}m";
+        }
+        return label;
     }
 
     public object ConvertBack(object? value, Type targetType, object? parameter, CultureInfo culture)

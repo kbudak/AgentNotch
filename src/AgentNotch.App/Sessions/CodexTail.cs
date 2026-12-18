@@ -116,7 +116,10 @@ public static class CodexTail
                 var parsed = CollectOneParsed(file.Path, file.MtimeUtc, file.Size, tailBytes);
                 if (parsed is null) continue;
                 var session = parsed.Session;
-                if (nowUtc - session.LastActivityUtc > IdleKeep) continue;
+                var keep = session.Subagents.Any(s => s.Status == SessionStatus.Working)
+                    ? TimeSpan.FromMinutes(45)
+                    : IdleKeep;
+                if (nowUtc - session.LastActivityUtc > keep) continue;
                 var usage = session.Usage.Count > 0 ? session.Usage : _latestUsage;
                 if (usage.Count > 0)
                     session.Usage = ClaudeUsageClient.RollOver(usage, nowUtc);
@@ -327,6 +330,11 @@ public static class CodexTail
 
     // ---------- rollout parsing ----------
 
+    private static readonly Regex BgProcRunningRegex = new(
+        @"^Process running with session ID\s+(\d+)", RegexOptions.Compiled | RegexOptions.CultureInvariant | RegexOptions.Multiline);
+
+    private readonly record struct CallBgMeta(string? CmdTitle, string? SessionId);
+
     /// <summary>One pass over the tail events -> session snapshot (JS collectOne).</summary>
     private static ParsedRollout? Parse(string path, DateTime mtimeUtc, int tailBytes)
     {
@@ -341,11 +349,17 @@ public static class CodexTail
         JsonElement? stateEvent = null;
         IReadOnlyList<UsageWindow> rateLimits = Array.Empty<UsageWindow>();
         var pending = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+        var callBgMeta = new Dictionary<string, CallBgMeta>(StringComparer.Ordinal);
+        var activeBgProcs = new Dictionary<string, (string Title, DateTime StartedUtc)>(StringComparer.Ordinal);
 
         foreach (var ev in events)
         {
             var type = GetString(ev, "type");
             var p = Payload(ev);
+            DateTime evTs = DateTime.TryParse(GetString(ev, "timestamp"), CultureInfo.InvariantCulture,
+                DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out var parsedStamp)
+                ? parsedStamp
+                : mtimeUtc;
             if (type == "session_meta")
             {
                 id = Keep(Keep(GetString(p, "id"), GetString(p, "session_id")), id)!;
@@ -419,11 +433,19 @@ public static class CodexTail
                     lastTool = Keep(parsedTool, lastTool);
                     lastTarget = Keep(parsedTarget, lastTarget);
                     var callId = Keep(GetString(p, "call_id"), GetString(p, "id"));
-                    if (callId is not null) pending[callId] = p;
+                    if (callId is not null)
+                    {
+                        pending[callId] = p;
+                        TrackBgCallMeta(callId, rawTool, rawInput, callBgMeta);
+                    }
                 }
                 else if (pt == "function_call_output" || pt == "custom_tool_call_output")
                 {
-                    if (GetString(p, "call_id") is { } callId) pending.Remove(callId);
+                    if (GetString(p, "call_id") is { } callId)
+                    {
+                        pending.Remove(callId);
+                        TrackBgCallOutput(callId, GetString(p, "output"), evTs, callBgMeta, activeBgProcs);
+                    }
                 }
             }
         }
@@ -458,6 +480,22 @@ public static class CodexTail
             status = SessionStatus.Finished;
         }
 
+        var bgSubagents = activeBgProcs.Count > 0
+            ? activeBgProcs
+                .OrderByDescending(kv => kv.Value.StartedUtc)
+                .Select(kv => new SubagentInfo("bg:" + kv.Key, kv.Value.Title, "bg-cmd", null, SessionStatus.Working, kv.Value.StartedUtc))
+                .ToList()
+            : (IReadOnlyList<SubagentInfo>)Array.Empty<SubagentInfo>();
+
+        if (bgSubagents.Count > 0 && status == SessionStatus.Finished)
+        {
+            status = SessionStatus.Working;
+            lastTool ??= "exec_command";
+            lastTarget = bgSubagents.Count > 1
+                ? $"{bgSubagents.Count} background commands running"
+                : "Background cmd: " + bgSubagents[0].Title;
+        }
+
         string summary;
         if (status == SessionStatus.Working)
             summary = lastTarget ?? (string.IsNullOrEmpty(lastTool) ? "Working…" : "Running " + lastTool);
@@ -489,12 +527,87 @@ public static class CodexTail
             TokensSpent = 0,
             StartedUtc = StartedFromName(path, mtimeUtc),
             LastActivityUtc = LatestTimestamp(events, mtimeUtc),
-            IsThinking = status == SessionStatus.Working && pending.Count == 0,
+            IsThinking = status == SessionStatus.Working && pending.Count == 0 && bgSubagents.Count == 0,
             NeedsApproval = status == SessionStatus.NeedsYou && pending.Values.Any(IsApprovalCall),
+            Subagents = bgSubagents,
         };
 
         var label = FormatAgentLabel(agentNickname, agentRole);
         return new ParsedRollout(session, id, parentThreadId, label);
+    }
+
+    private static void TrackBgCallMeta(
+        string callId, string? rawTool, string? rawInput, Dictionary<string, CallBgMeta> map)
+    {
+        if (string.IsNullOrEmpty(rawTool) || string.IsNullOrEmpty(rawInput)) return;
+        bool isExec = rawTool.Equals("exec_command", StringComparison.OrdinalIgnoreCase)
+            || rawTool.Equals("shell_command", StringComparison.OrdinalIgnoreCase)
+            || rawTool.Equals("exec", StringComparison.OrdinalIgnoreCase);
+        bool isStdin = rawTool.Equals("write_stdin", StringComparison.OrdinalIgnoreCase);
+        if (!isExec && !isStdin) return;
+
+        try
+        {
+            using var doc = JsonDocument.Parse(rawInput);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object) return;
+
+            if (isExec)
+            {
+                var cmd = GetString(root, "cmd") ?? GetString(root, "command");
+                if (!string.IsNullOrWhiteSpace(cmd))
+                    map[callId] = new CallBgMeta(ShortCommand(cmd), null);
+            }
+            else if (isStdin && root.TryGetProperty("session_id", out var sidProp))
+            {
+                string? sid = sidProp.ValueKind == JsonValueKind.Number
+                    ? sidProp.GetRawText()
+                    : (sidProp.ValueKind == JsonValueKind.String ? sidProp.GetString() : null);
+                if (!string.IsNullOrEmpty(sid))
+                    map[callId] = new CallBgMeta(null, sid);
+            }
+        }
+        catch (JsonException)
+        {
+            if (isExec)
+            {
+                var m = CmdRegex.Match(rawInput);
+                if (m.Success)
+                    map[callId] = new CallBgMeta(ShortCommand(m.Groups[1].Value), null);
+            }
+        }
+    }
+
+    private static void TrackBgCallOutput(
+        string callId,
+        string? output,
+        DateTime evTs,
+        Dictionary<string, CallBgMeta> callMeta,
+        Dictionary<string, (string Title, DateTime StartedUtc)> activeBgProcs)
+    {
+        if (string.IsNullOrEmpty(output)) return;
+        callMeta.TryGetValue(callId, out var meta);
+
+        var outIdx = output.IndexOf("\nOutput:", StringComparison.Ordinal);
+        var header = outIdx >= 0 ? output[..outIdx] : (output.Length <= 256 ? output : output[..256]);
+        var runMatch = BgProcRunningRegex.Match(header);
+        if (runMatch.Success)
+        {
+            var sid = runMatch.Groups[1].Value;
+            if (!activeBgProcs.ContainsKey(sid))
+            {
+                activeBgProcs[sid] = (meta.CmdTitle ?? "Background command", evTs);
+            }
+            return;
+        }
+
+        if (meta.SessionId is not null
+            && (header.Contains("Process exited with code", StringComparison.OrdinalIgnoreCase)
+                || header.Contains("Unknown session ID", StringComparison.OrdinalIgnoreCase)
+                || header.Contains("not found", StringComparison.OrdinalIgnoreCase)))
+        {
+            activeBgProcs.Remove(meta.SessionId);
+        }
     }
 
     private static string? FormatAgentLabel(string? nickname, string? role)
@@ -627,7 +740,9 @@ public static class CodexTail
             {
                 // Clone before mutating so cached AgentSession instances remain immutable.
                 session = CloneSession(session);
-                var subs = new List<(SubagentInfo Info, DateTime ActivityUtc)>(children.Count);
+                var subs = new List<(SubagentInfo Info, DateTime ActivityUtc)>(children.Count + session.Subagents.Count);
+                foreach (var existingSub in session.Subagents)
+                    subs.Add((existingSub, existingSub.StartedUtc));
                 int workingCount = 0;
                 SubagentInfo? leadSub = null;
 

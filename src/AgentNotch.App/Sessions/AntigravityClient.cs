@@ -175,7 +175,7 @@ public sealed class AntigravityClient : IDisposable
                     _consecutiveRpcFailures = 0;
                     await RefreshQuotasAndConfigsAsync(active.Port, active.Token, active.UseHttps).ConfigureAwait(false);
                     var nowUtc = DateTime.UtcNow;
-                    var tasks = MergeActiveBrainSessions(MapTrajectories(okResp, nowUtc, LiveMaxTasks), nowUtc);
+                    var tasks = MergeActiveBrainSessions(MapTrajectories(okResp, nowUtc, LiveMaxTasks), CollectFromBrainDir(nowUtc));
                     if (tasks.Count > 0)
                     {
                         var first = tasks[0];
@@ -214,7 +214,7 @@ public sealed class AntigravityClient : IDisposable
                             _activeEndpoint = (primary.Token, primary.Source, port, ok.UseHttps);
                             await RefreshQuotasAndConfigsAsync(port, primary.Token, ok.UseHttps).ConfigureAwait(false);
                             var nowUtc = DateTime.UtcNow;
-                            var tasks = MergeActiveBrainSessions(MapTrajectories(ok.Response, nowUtc, LiveMaxTasks), nowUtc);
+                            var tasks = MergeActiveBrainSessions(MapTrajectories(ok.Response, nowUtc, LiveMaxTasks), CollectFromBrainDir(nowUtc));
                             if (tasks.Count > 0)
                             {
                                 var first = tasks[0];
@@ -247,7 +247,7 @@ public sealed class AntigravityClient : IDisposable
                                     _activeEndpoint = (cand.Token, cand.Source, port, useHttps);
                                     await RefreshQuotasAndConfigsAsync(port, cand.Token, useHttps).ConfigureAwait(false);
                                     var nowUtc = DateTime.UtcNow;
-                                    var tasks = MergeActiveBrainSessions(MapTrajectories(okResp, nowUtc, LiveMaxTasks), nowUtc);
+                                    var tasks = MergeActiveBrainSessions(MapTrajectories(okResp, nowUtc, LiveMaxTasks), CollectFromBrainDir(nowUtc));
                                     if (tasks.Count > 0)
                                     {
                                         var first = tasks[0];
@@ -299,21 +299,29 @@ public sealed class AntigravityClient : IDisposable
         }
     }
 
-    private List<AgentSession> MergeActiveBrainSessions(List<AgentSession> rpcTasks, DateTime nowUtc)
+    internal static List<AgentSession> MergeActiveBrainSessions(
+        List<AgentSession> rpcTasks,
+        IReadOnlyList<AgentSession> local)
     {
         try
         {
-            var local = CollectFromBrainDir(nowUtc);
             if (local.Count == 0) return rpcTasks;
 
             var seenIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            void MarkSeen(string? id)
+            {
+                if (string.IsNullOrWhiteSpace(id)) return;
+                seenIds.Add(id);
+                if (id.StartsWith("antigravity:", StringComparison.OrdinalIgnoreCase))
+                    seenIds.Add(id["antigravity:".Length..]);
+            }
+
             foreach (var t in rpcTasks)
             {
-                seenIds.Add(t.SessionId);
-                if (t.SessionId.StartsWith("antigravity:", StringComparison.OrdinalIgnoreCase))
-                    seenIds.Add(t.SessionId["antigravity:".Length..]);
+                MarkSeen(t.SessionId);
+                MarkSeen(t.NativeId);
                 foreach (var sa in t.Subagents)
-                    seenIds.Add(sa.Id);
+                    MarkSeen(sa.Id);
             }
 
             foreach (var b in local)
@@ -322,10 +330,13 @@ public sealed class AntigravityClient : IDisposable
                 var rawId = b.SessionId.StartsWith("antigravity:", StringComparison.OrdinalIgnoreCase)
                     ? b.SessionId["antigravity:".Length..]
                     : b.SessionId;
-                if (seenIds.Contains(b.SessionId) || seenIds.Contains(rawId)) continue;
+                if (seenIds.Contains(b.SessionId)
+                    || seenIds.Contains(rawId)
+                    || (!string.IsNullOrEmpty(b.NativeId) && seenIds.Contains(b.NativeId)))
+                    continue;
                 rpcTasks.Add(b);
-                seenIds.Add(b.SessionId);
-                seenIds.Add(rawId);
+                MarkSeen(b.SessionId);
+                MarkSeen(b.NativeId);
             }
         }
         catch { /* never break live RPC results */ }
@@ -1153,7 +1164,18 @@ public sealed class AntigravityClient : IDisposable
         public long TokensSpent;
         public DateTime? StartedUtc;
         public DateTime? TimestampUtc;
+        public IReadOnlyList<SubagentInfo>? BackgroundTasks;
     }
+
+    private static readonly Regex AgBgStartRegex = new(
+        @"^Tool is running as a background task with task id:\s*([^\s\r\n]+)",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant | RegexOptions.Multiline);
+    private static readonly Regex AgBgDescRegex = new(
+        @"^Task Description:\s*([^\r\n]+)",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant | RegexOptions.Multiline);
+    private static readonly Regex AgBgFinishRegex = new(
+        @"Task id\s+""([^""]+)""\s+finished",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
     private static readonly Regex ModelSelectionPattern = new(
         @"Model Selection(?:`|\\u0060)?\s+from\s+.*?\s+to\s+(.*?)(?:\.|\r|\n|\\n)",
@@ -1366,6 +1388,7 @@ public sealed class AntigravityClient : IDisposable
             long tokensSpent = CountTranscriptTokens(transcriptPath);
             string? finalModel = detectedModel ?? detectedRawModel;
             string? finalCwd = detectedCwd ?? fallbackCwd;
+            var activeBgTasks = ExtractActiveBackgroundTasks(lines);
 
             if (status is not null)
             {
@@ -1385,10 +1408,11 @@ public sealed class AntigravityClient : IDisposable
                     TokensSpent = tokensSpent,
                     StartedUtc = startedUtc,
                     TimestampUtc = latestTimestampUtc,
+                    BackgroundTasks = activeBgTasks.Count > 0 ? activeBgTasks : null,
                 };
             }
 
-            if (finalModel is not null || tokensSpent > 0 || finalCwd is not null)
+            if (finalModel is not null || tokensSpent > 0 || finalCwd is not null || activeBgTasks.Count > 0)
             {
                 return new TranscriptInfo
                 {
@@ -1396,6 +1420,7 @@ public sealed class AntigravityClient : IDisposable
                     Cwd = finalCwd,
                     TokensSpent = tokensSpent,
                     StartedUtc = startedUtc,
+                    BackgroundTasks = activeBgTasks.Count > 0 ? activeBgTasks : null,
                 };
             }
         }
@@ -1405,6 +1430,133 @@ public sealed class AntigravityClient : IDisposable
         }
 
         return default;
+    }
+
+    private static List<SubagentInfo> ExtractActiveBackgroundTasks(string[] lines)
+    {
+        var active = new Dictionary<string, SubagentInfo>(StringComparer.OrdinalIgnoreCase);
+        bool lastWasDaemon = false;
+        string? lastRunSummary = null;
+
+        foreach (var line in lines)
+        {
+            if (line.Length < 20 || !line.StartsWith('{') || !line.EndsWith('}')) continue;
+            bool interesting = line.Contains("run_command", StringComparison.Ordinal)
+                || line.Contains("manage_task", StringComparison.Ordinal)
+                || line.Contains("background task with task id", StringComparison.Ordinal)
+                || line.Contains("finished with result:", StringComparison.Ordinal)
+                || line.Contains("background tasks have been stopped", StringComparison.Ordinal);
+            if (!interesting) continue;
+
+            try
+            {
+                using var doc = JsonDocument.Parse(line);
+                var root = doc.RootElement;
+                var type = FirstString(root, "type") ?? "";
+                var ts = TryParseIsoUtc(FirstString(root, "created_at", "timestamp")) ?? DateTime.UtcNow;
+
+                if (type == "PLANNER_RESPONSE"
+                    && root.TryGetProperty("tool_calls", out var tcs)
+                    && tcs.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var call in tcs.EnumerateArray())
+                    {
+                        var name = FirstString(call, "name") ?? "";
+                        if (name.Equals("run_command", StringComparison.OrdinalIgnoreCase))
+                        {
+                            lastWasDaemon = false;
+                            lastRunSummary = null;
+                            if (call.TryGetProperty("args", out var args) && args.ValueKind == JsonValueKind.Object)
+                            {
+                                if (args.TryGetProperty("IsDaemon", out var dm))
+                                {
+                                    lastWasDaemon = dm.ValueKind == JsonValueKind.True
+                                        || (dm.ValueKind == JsonValueKind.String
+                                            && string.Equals(UnwrapJsonString(dm.GetString()), "true", StringComparison.OrdinalIgnoreCase));
+                                }
+                                var sum = UnwrapJsonString(FirstString(args, "toolSummary"));
+                                var cmd = UnwrapJsonString(FirstString(args, "CommandLine", "command"));
+                                lastRunSummary = !string.IsNullOrEmpty(sum)
+                                    ? CollapseExcerpt(sum, 60)
+                                    : (!string.IsNullOrEmpty(cmd) ? ShortCommand(cmd) : null);
+                            }
+                        }
+                        else if (name.Equals("manage_task", StringComparison.OrdinalIgnoreCase)
+                                 && call.TryGetProperty("args", out var mArgs)
+                                 && mArgs.ValueKind == JsonValueKind.Object)
+                        {
+                            var action = UnwrapJsonString(FirstString(mArgs, "Action", "action"));
+                            var tid = UnwrapJsonString(FirstString(mArgs, "TaskId", "taskId"));
+                            if (string.Equals(action, "kill", StringComparison.OrdinalIgnoreCase)
+                                && !string.IsNullOrEmpty(tid))
+                            {
+                                active.Remove(tid);
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                var content = FirstString(root, "content");
+                if (string.IsNullOrEmpty(content)) continue;
+
+                if (type == "SYSTEM_MESSAGE")
+                {
+                    if (content.Contains("All your subagents and background tasks have been stopped", StringComparison.OrdinalIgnoreCase))
+                    {
+                        active.Clear();
+                        continue;
+                    }
+
+                    var finMatch = AgBgFinishRegex.Match(content);
+                    if (finMatch.Success)
+                        active.Remove(finMatch.Groups[1].Value.Trim());
+                    continue;
+                }
+
+                if (type == "GENERIC"
+                    && !content.Contains("\nCompleted At:", StringComparison.Ordinal))
+                {
+                    var header = content.Length <= 512 ? content : content[..512];
+                    var startMatch = AgBgStartRegex.Match(header);
+                    if (startMatch.Success)
+                    {
+                        var taskId = startMatch.Groups[1].Value.Trim();
+                        if (!lastWasDaemon && taskId.Length > 0)
+                        {
+                            var descMatch = AgBgDescRegex.Match(header);
+                            var title = descMatch.Success
+                                ? CollapseExcerpt(descMatch.Groups[1].Value, 60)
+                                : lastRunSummary;
+                            active[taskId] = new SubagentInfo(
+                                Id: taskId,
+                                Title: title ?? "Background command",
+                                Agent: "bg-cmd",
+                                Model: null,
+                                Status: SessionStatus.Working,
+                                StartedUtc: ts);
+                        }
+                        lastWasDaemon = false;
+                    }
+                }
+            }
+            catch { }
+        }
+
+        return active.Values.OrderByDescending(x => x.StartedUtc).ToList();
+    }
+
+    private static List<SubagentInfo> FilterLiveBackgroundTasks(IReadOnlyList<SubagentInfo>? tasks, DateTime nowUtc)
+    {
+        if (tasks is null || tasks.Count == 0) return new List<SubagentInfo>();
+        var live = new List<SubagentInfo>(tasks.Count);
+        foreach (var t in tasks)
+        {
+            if (t.StartedUtc > nowUtc.AddMinutes(5)) continue;
+            if (nowUtc - t.StartedUtc > TimeSpan.FromHours(4)) continue;
+            live.Add(t);
+        }
+        return live;
     }
 
     private static DateTime? TryParseIsoUtc(string? text)
@@ -1486,10 +1638,15 @@ public sealed class AntigravityClient : IDisposable
                 {
                     var summary = UnwrapJsonString(FirstString(toolArgs, "toolSummary"));
                     var cmd = UnwrapJsonString(FirstString(toolArgs, "CommandLine", "command", "cmd"));
-                    if (!string.IsNullOrEmpty(cmd))
-                        described = "Running " + ShortCommand(cmd);
-                    else if (!string.IsNullOrEmpty(summary))
+                    var firstLine = cmd?.Split('\n')[0].Trim() ?? "";
+                    bool noisyScript = firstLine.StartsWith("@'", StringComparison.Ordinal)
+                        || firstLine.StartsWith("@\"", StringComparison.Ordinal)
+                        || firstLine.StartsWith("<<", StringComparison.Ordinal)
+                        || firstLine.Length <= 2;
+                    if (!string.IsNullOrEmpty(summary) && (string.IsNullOrEmpty(cmd) || noisyScript))
                         described = CollapseExcerpt(summary, 80);
+                    else if (!string.IsNullOrEmpty(cmd))
+                        described = "Running " + ShortCommand(cmd);
                 }
                 else if (toolName.Equals("read_file", StringComparison.OrdinalIgnoreCase)
                          || toolName.Equals("view_file", StringComparison.OrdinalIgnoreCase)
@@ -1806,9 +1963,13 @@ public sealed class AntigravityClient : IDisposable
                 var info = InspectTranscriptFile(transcriptPath);
                 if (info.Status is not { } status) continue;
 
+                var liveBg = FilterLiveBackgroundTasks(info.BackgroundTasks, nowUtc);
+                if (liveBg.Count > 0 && status == SessionStatus.Finished)
+                    status = SessionStatus.Working;
+
                 var updatedAtUtc = info.TimestampUtc ?? mtimeUtc;
                 var keep = status is SessionStatus.Working or SessionStatus.NeedsYou ? WorkingKeep : TaskKeep;
-                if (nowUtc - updatedAtUtc > keep) continue;
+                if (liveBg.Count == 0 && nowUtc - updatedAtUtc > keep) continue;
 
                 relations.TryGetValue(id, out var rel);
                 var cwd = ReadWorkspace(summaries, id) ?? info.Cwd ?? "";
@@ -1818,6 +1979,15 @@ public sealed class AntigravityClient : IDisposable
                 string model = ResolveModelLabel(info.Model, modelLabels) ?? "Gemini";
                 var tool = status == SessionStatus.Working || status == SessionStatus.NeedsYou ? info.Tool : null;
                 var target = status == SessionStatus.Working || status == SessionStatus.NeedsYou ? info.Target : null;
+                var msg = info.Message ?? (status == SessionStatus.Working ? "Working…" : "Task complete");
+                if (liveBg.Count > 0 && string.IsNullOrEmpty(target))
+                {
+                    tool ??= "run_command";
+                    target = liveBg.Count > 1
+                        ? $"{liveBg.Count} background commands running"
+                        : "Background cmd: " + liveBg[0].Title;
+                    msg = target;
+                }
 
                 var usage = usageSelector?.Invoke(model);
                 var rolledUsage = usage is { Count: > 0 }
@@ -1827,6 +1997,7 @@ public sealed class AntigravityClient : IDisposable
                 var session = new AgentSession
                 {
                     SessionId = "antigravity:" + id,
+                    NativeId = id,
                     Agent = "antigravity",
                     Host = "antigravity",
                     Model = model,
@@ -1838,14 +2009,15 @@ public sealed class AntigravityClient : IDisposable
                     StartedUtc = info.StartedUtc ?? updatedAtUtc,
                     Pid = 0,
                     Status = status,
-                    IsThinking = status == SessionStatus.Working && string.IsNullOrEmpty(tool),
+                    IsThinking = status == SessionStatus.Working && string.IsNullOrEmpty(tool) && liveBg.Count == 0,
                     NeedsApproval = status == SessionStatus.NeedsYou
                         && !string.Equals(tool, "ask_question", StringComparison.OrdinalIgnoreCase),
                     CurrentTool = tool,
                     CurrentTarget = target,
-                    LastMessage = info.Message ?? (status == SessionStatus.Working ? "Working…" : "Task complete"),
+                    LastMessage = msg,
                     TokensSpent = info.TokensSpent,
                     LastActivityUtc = updatedAtUtc,
+                    Subagents = liveBg,
                 };
 
                 string? parentId = !string.IsNullOrWhiteSpace(rel?.ParentConversationId)
@@ -2164,8 +2336,12 @@ public sealed class AntigravityClient : IDisposable
                     mapped = SessionStatus.Finished;
                 if (mapped is not { } status) continue;
 
+                var liveBg = FilterLiveBackgroundTasks(transcript.BackgroundTasks, nowUtc);
+                if (liveBg.Count > 0 && status == SessionStatus.Finished)
+                    status = SessionStatus.Working;
+
                 var updatedAtUtc = transcript.TimestampUtc is { } tt && tt > rpcUpdatedAtUtc ? tt : rpcUpdatedAtUtc;
-                if (status != SessionStatus.Working && status != SessionStatus.NeedsYou && nowUtc - updatedAtUtc > TaskKeep) continue;
+                if (liveBg.Count == 0 && status != SessionStatus.Working && status != SessionStatus.NeedsYou && nowUtc - updatedAtUtc > TaskKeep) continue;
 
                 var cwd = ExtractCwd(t) ?? ReadWorkspace(summaries, mapKey)
                     ?? (convId != mapKey ? ReadWorkspace(summaries, convId) : null) ?? transcript.Cwd;
@@ -2185,6 +2361,14 @@ public sealed class AntigravityClient : IDisposable
                 };
                 var tool = (status == SessionStatus.Working || status == SessionStatus.NeedsYou) ? transcript.Tool : null;
                 var target = (status == SessionStatus.Working || status == SessionStatus.NeedsYou) ? transcript.Target : null;
+                if (liveBg.Count > 0 && string.IsNullOrEmpty(target))
+                {
+                    tool ??= "run_command";
+                    target = liveBg.Count > 1
+                        ? $"{liveBg.Count} background commands running"
+                        : "Background cmd: " + liveBg[0].Title;
+                    message = target;
+                }
 
                 string? rawModel = !string.IsNullOrEmpty(transcript.Model)
                     ? transcript.Model
@@ -2217,6 +2401,7 @@ public sealed class AntigravityClient : IDisposable
                 var session = new AgentSession
                 {
                     SessionId = "antigravity:" + id,
+                    NativeId = mapKey ?? convId ?? id,
                     Agent = "antigravity",
                     Host = "antigravity",
                     Model = model,
@@ -2228,7 +2413,7 @@ public sealed class AntigravityClient : IDisposable
                     StartedUtc = CoerceTimestamp(FirstTruthy(t, CreatedKeys), transcript.StartedUtc ?? updatedAtUtc),
                     Pid = 0,
                     Status = status,
-                    IsThinking = status == SessionStatus.Working && string.IsNullOrEmpty(tool),
+                    IsThinking = status == SessionStatus.Working && string.IsNullOrEmpty(tool) && liveBg.Count == 0,
                     NeedsApproval = status == SessionStatus.NeedsYou
                         && (rpcNeedsYou || !string.Equals(tool, "ask_question", StringComparison.OrdinalIgnoreCase)),
                     CurrentTool = tool,
@@ -2236,6 +2421,7 @@ public sealed class AntigravityClient : IDisposable
                     LastMessage = message,
                     TokensSpent = transcript.TokensSpent,
                     LastActivityUtc = updatedAtUtc,
+                    Subagents = liveBg,
                 };
 
                 entries.Add(new MappedTrajectory(session, id, mapKey ?? convId, parentId, agentName, summary ?? rel?.Title));
@@ -2461,6 +2647,8 @@ public sealed class AntigravityClient : IDisposable
             if (attachedByParent.TryGetValue(s, out var subs) && subs.Count > 0)
             {
                 var dedup = new Dictionary<string, (SubagentInfo Info, DateTime ActivityUtc)>(StringComparer.OrdinalIgnoreCase);
+                foreach (var existingSub in s.Subagents)
+                    dedup[existingSub.Id] = (existingSub, existingSub.StartedUtc);
                 foreach (var item in subs)
                 {
                     if (!dedup.TryGetValue(item.Info.Id, out var prev) || item.ActivityUtc > prev.ActivityUtc)

@@ -19,7 +19,8 @@ public sealed record RegistrySession(
     string? Cwd,
     string Entrypoint,
     string? Status,
-    DateTime? StatusUpdatedAtUtc);
+    DateTime? StatusUpdatedAtUtc,
+    DateTime? ProcStartUtc = null);
 
 /// <summary>
 /// Pure transcript/registry parsing and status derivation — a faithful C# port of
@@ -62,6 +63,13 @@ public static class TranscriptTail
     /// from — drop them. They reappear the moment they do something again.
     /// </summary>
     public static readonly TimeSpan IdleKeep = TimeSpan.FromMinutes(10);
+
+    /// <summary>
+    /// Upper bound for a background command that never emitted a completion notification
+    /// (e.g. an orphaned shell whose session crashed). Long test suites / builds easily
+    /// run 30–90+ minutes without writing stdout continuously.
+    /// </summary>
+    public static readonly TimeSpan BgCommandMax = TimeSpan.FromHours(6);
 
     // ---------- tail reading + line parsing ----------
 
@@ -124,6 +132,8 @@ public static class TranscriptTail
     {
         foreach (var path in TailCache.Keys)
             if (!keep.Contains(path)) TailCache.TryRemove(path, out _);
+        foreach (var path in BgTaskCache.Keys)
+            if (!keep.Contains(path)) BgTaskCache.TryRemove(path, out _);
     }
 
     /// <summary>Parses NDJSON text; unparseable lines (e.g. a cut-off first line) are skipped.</summary>
@@ -506,7 +516,8 @@ public static class TranscriptTail
                 GetString(root, "cwd"),
                 string.IsNullOrEmpty(entrypoint) ? "cli" : entrypoint,
                 GetString(root, "status"),
-                ParseTimestamp(root, "statusUpdatedAt"));
+                ParseTimestamp(root, "statusUpdatedAt"),
+                ParseFileTimeUtc(root, "procStart"));
         }
         catch
         {
@@ -669,30 +680,18 @@ public static class TranscriptTail
                 if (activityUtc > nowUtc) activityUtc = nowUtc;
 
                 var subagents = CollectSubagents(file, nowUtc, touched, out var latestSubUtc);
+                var bgCommands = CollectBackgroundCommands(file, nowUtc, reg.ProcStartUtc, out var latestBgUtc);
                 if (latestSubUtc > activityUtc) activityUtc = latestSubUtc;
+                if (latestBgUtc > activityUtc) activityUtc = latestBgUtc;
+                var allChildren = MergeSubagentsAndBackgroundTasks(subagents, bgCommands);
                 var age = nowUtc - activityUtc;
 
                 TimeSpan? statusAge = reg.StatusUpdatedAtUtc is { } su ? nowUtc - su : null;
                 var status = DeriveStatus(events, age, reg.Status, statusAge);
 
-                // Live subagents keep the parent session active even when the parent turn
-                // already returned (e.g. background Agent/Task runs).
-                int workingSubs = 0;
-                SubagentInfo? leadSub = null;
-                foreach (var sa in subagents)
-                {
-                    if (sa.Status == SessionStatus.NeedsYou)
-                    {
-                        if (status != SessionStatus.NeedsYou) status = SessionStatus.NeedsYou;
-                        leadSub ??= sa;
-                    }
-                    else if (sa.Status == SessionStatus.Working)
-                    {
-                        workingSubs++;
-                        if (status == SessionStatus.Finished) status = SessionStatus.Working;
-                        leadSub ??= sa;
-                    }
-                }
+                // Live subagents and running background commands keep the parent session active
+                // even when the parent turn already returned (e.g. background Bash / Agent runs).
+                ElevateFromChildren(allChildren, ref status, out var leadSub, out var leadBg, out int workingSubs, out int workingBg);
 
                 // Only agents running NOW: drop any non-working session gone quiet.
                 if (status != SessionStatus.Working && status != SessionStatus.NeedsYou && age > IdleKeep) continue;
@@ -712,16 +711,13 @@ public static class TranscriptTail
                 // row says where the question is; clicking it jumps there.
                 if (browserGate) target = "Waiting for you to allow it";
 
-                // If the parent is idle/waiting while subagents are running, surface what
-                // the subagent(s) are doing rather than leaving a stale completed message.
-                if (target is null && leadSub is not null)
+                // If the parent is idle/waiting while subagents or background commands are running,
+                // surface what is actually running rather than leaving a stale completed message.
+                if (target is null && (leadSub is not null || leadBg is not null))
                 {
-                    if (leadSub.Status == SessionStatus.NeedsYou)
-                        target = "Subagent waiting: " + leadSub.Title;
-                    else if (workingSubs > 1)
-                        target = $"{workingSubs} subagents running";
-                    else if (workingSubs == 1)
-                        target = "Subagent: " + leadSub.Title;
+                    target = DescribeChildActivity(leadSub, leadBg, workingSubs, workingBg);
+                    if (tool is null && leadBg is not null && leadSub is null)
+                        tool = leadBg.Agent == "bg-monitor" ? "Monitor" : "Bash";
                 }
 
                 // Mid-thought there is no tool to name, so the row would fall back to
@@ -733,9 +729,11 @@ public static class TranscriptTail
                     target = "Thinking…";
 
                 var cwd = reg.Cwd ?? "";
+                var transcriptId = Path.GetFileNameWithoutExtension(file);
                 candidates.Add(new AgentSession
                 {
                     SessionId = reg.SessionId,
+                    NativeId = !string.IsNullOrEmpty(transcriptId) ? transcriptId : reg.SessionId,
                     Model = PrettyClaudeModel(LastModel(events), includePrefix: true),
                     Cwd = cwd,
                     ProjectName = ProjectNameOf(cwd),
@@ -743,13 +741,13 @@ public static class TranscriptTail
                     StartedUtc = startedUtc,
                     Pid = reg.Pid,
                     Status = status,
-                    IsThinking = status == SessionStatus.Working && tool is null && leadSub is null,
+                    IsThinking = status == SessionStatus.Working && tool is null && leadSub is null && leadBg is null,
                     CurrentTool = tool,
                     CurrentTarget = target,
                     LastMessage = Excerpt(LastAssistantText(events), 120),
                     TokensSpent = spend.Tokens,
                     LastActivityUtc = activityUtc,
-                    Subagents = subagents,
+                    Subagents = allChildren,
                 });
             }
             catch (Exception ex)
@@ -987,13 +985,16 @@ public static class TranscriptTail
 
                         var events = ReadTailEventsCached(file, fi.LastWriteTimeUtc, fi.Length);
                         var subagents = CollectSubagents(file, nowUtc, null, out var latestSubUtc);
-                        if (events.Count == 0 && subagents.Count == 0) continue;
+                        var bgCommands = CollectBackgroundCommands(file, nowUtc, minStartedUtc: null, out var latestBgUtc);
+                        var allChildren = MergeSubagentsAndBackgroundTasks(subagents, bgCommands);
+                        if (events.Count == 0 && allChildren.Count == 0) continue;
 
                         var turnUtc = LastTurnTimeUtc(events);
-                        if (turnUtc is null && subagents.Count == 0) continue;
+                        if (turnUtc is null && allChildren.Count == 0) continue;
 
-                        var activityUtc = turnUtc ?? latestSubUtc;
+                        var activityUtc = turnUtc ?? (latestSubUtc > latestBgUtc ? latestSubUtc : latestBgUtc);
                         if (latestSubUtc > activityUtc) activityUtc = latestSubUtc;
+                        if (latestBgUtc > activityUtc) activityUtc = latestBgUtc;
                         if (activityUtc > nowUtc) activityUtc = nowUtc;
                         var age = nowUtc - activityUtc;
 
@@ -1001,25 +1002,10 @@ public static class TranscriptTail
                             ? DeriveStatus(events, age, null, null)
                             : SessionStatus.Finished;
 
-                        int workingSubs = 0;
-                        SubagentInfo? leadSub = null;
-                        foreach (var sa in subagents)
-                        {
-                            if (sa.Status == SessionStatus.NeedsYou)
-                            {
-                                status = SessionStatus.NeedsYou;
-                                leadSub ??= sa;
-                            }
-                            else if (sa.Status == SessionStatus.Working)
-                            {
-                                workingSubs++;
-                                if (status == SessionStatus.Finished) status = SessionStatus.Working;
-                                leadSub ??= sa;
-                            }
-                        }
+                        ElevateFromChildren(allChildren, ref status, out var leadSub, out var leadBg, out int workingSubs, out int workingBg);
 
                         if (status == SessionStatus.Finished && age > IdleKeep) continue;
-                        if (status != SessionStatus.Finished && age > BusyMax) continue;
+                        if (status != SessionStatus.Finished && workingBg == 0 && age > BusyMax) continue;
 
                         spendCache.TryGetValue(sid, out var prevSpend);
                         var spend = prevSpend.Offset == fi.Length ? prevSpend : AddSpend(file, prevSpend);
@@ -1028,11 +1014,11 @@ public static class TranscriptTail
                         string? tool = null, target = null;
                         if (status == SessionStatus.Working || (status == SessionStatus.NeedsYou && IsPendingTool(events)))
                             (tool, target) = LastToolUse(events);
-                        if (target is null && leadSub is not null)
+                        if (target is null && (leadSub is not null || leadBg is not null))
                         {
-                            target = leadSub.Status == SessionStatus.NeedsYou
-                                ? "Subagent waiting: " + leadSub.Title
-                                : (workingSubs > 1 ? $"{workingSubs} subagents running" : "Subagent: " + leadSub.Title);
+                            target = DescribeChildActivity(leadSub, leadBg, workingSubs, workingBg);
+                            if (tool is null && leadBg is not null && leadSub is null)
+                                tool = leadBg.Agent == "bg-monitor" ? "Monitor" : "Bash";
                         }
 
                         var cwd = ExtractCwd(events) ?? "";
@@ -1051,13 +1037,13 @@ public static class TranscriptTail
                             StartedUtc = fi.CreationTimeUtc,
                             Pid = 0,
                             Status = status,
-                            IsThinking = status == SessionStatus.Working && tool is null && leadSub is null,
+                            IsThinking = status == SessionStatus.Working && tool is null && leadSub is null && leadBg is null,
                             CurrentTool = tool,
                             CurrentTarget = target,
                             LastMessage = Excerpt(LastAssistantText(events), 120),
                             TokensSpent = spend.Tokens,
                             LastActivityUtc = activityUtc,
-                            Subagents = subagents,
+                            Subagents = allChildren,
                         });
                     }
                     catch { /* skip single file error */ }
@@ -1069,6 +1055,532 @@ public static class TranscriptTail
             AppLog.Write("sessions: unregistered claude scan failed: " + ex.Message);
         }
         return results;
+    }
+
+    private static readonly byte[] BgTaskIdNeedle = Encoding.UTF8.GetBytes("backgroundTaskId");
+    private static readonly byte[] TaskNotifNeedle = Encoding.UTF8.GetBytes("task-notification");
+    private static readonly byte[] ToolUseNeedle = Encoding.UTF8.GetBytes("\"tool_use\"");
+    private static readonly byte[] BashNameNeedle = Encoding.UTF8.GetBytes("\"Bash\"");
+    private static readonly byte[] PowerShellNameNeedle = Encoding.UTF8.GetBytes("\"PowerShell\"");
+    private static readonly byte[] MonitorNameNeedle = Encoding.UTF8.GetBytes("\"Monitor\"");
+    private static readonly byte[] TaskStopNameNeedle = Encoding.UTF8.GetBytes("\"TaskStop\"");
+    private static readonly byte[] KillShellNameNeedle = Encoding.UTF8.GetBytes("\"KillShell\"");
+    private static readonly byte[] MonitorStartedNeedle = Encoding.UTF8.GetBytes("Monitor started");
+    private static readonly byte[] BgRunningTextNeedle = Encoding.UTF8.GetBytes("Command running in background");
+    private static readonly byte[] TaskIdFieldNeedle = Encoding.UTF8.GetBytes("\"taskId\"");
+
+    private static readonly Regex TaskNotifIdRegex = new(
+        @"<task-id>\s*([^<\s]+)\s*</task-id>", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+    private static readonly Regex TaskNotifStatusRegex = new(
+        @"<status>\s*([^<\s]+)\s*</status>", RegexOptions.Compiled | RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
+    private static readonly Regex BgCmdTextRegex = new(
+        @"^\s*Command running in background with ID:\s*([A-Za-z0-9_-]+)", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+    private static readonly Regex MonitorStartTextRegex = new(
+        @"^\s*Monitor started\s*\(task\s+([A-Za-z0-9_-]+)", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    private readonly record struct BgToolMeta(string ToolName, string? Description, string? Command, DateTime TimestampUtc);
+
+    private sealed class BgTaskRecord
+    {
+        public required string Id { get; init; }
+        public required string Kind { get; init; } // "bg-cmd" or "bg-monitor"
+        public required string Title { get; init; }
+        public string? OutputPath { get; init; }
+        public long TimeoutMs { get; init; }
+        public DateTime StartedUtc { get; init; }
+        public DateTime? FinishedUtc { get; set; }
+    }
+
+    private sealed class BgScanState
+    {
+        public readonly object Gate = new();
+        public long Offset;
+        public readonly Dictionary<string, BgToolMeta> ToolUses = new(StringComparer.Ordinal);
+        public readonly Dictionary<string, BgTaskRecord> Active = new(StringComparer.OrdinalIgnoreCase);
+        public readonly Dictionary<string, BgTaskRecord> Finished = new(StringComparer.OrdinalIgnoreCase);
+    }
+
+    private static readonly ConcurrentDictionary<string, BgScanState> BgTaskCache =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    internal static bool IsBackgroundChild(SubagentInfo s) =>
+        string.Equals(s.Agent, "bg-cmd", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(s.Agent, "bg-monitor", StringComparison.OrdinalIgnoreCase);
+
+    private static List<SubagentInfo> MergeSubagentsAndBackgroundTasks(
+        List<SubagentInfo> subagents,
+        List<SubagentInfo> bgCommands)
+    {
+        if (bgCommands.Count == 0) return subagents;
+        if (subagents.Count == 0) return bgCommands;
+
+        var seen = new HashSet<string>(subagents.Select(s => s.Id), StringComparer.OrdinalIgnoreCase);
+        var merged = new List<SubagentInfo>(subagents.Count + bgCommands.Count);
+        merged.AddRange(subagents);
+        foreach (var bg in bgCommands)
+        {
+            if (seen.Add(bg.Id)) merged.Add(bg);
+        }
+
+        static int ChildRank(SessionStatus s) => s switch
+        {
+            SessionStatus.NeedsYou => 0,
+            SessionStatus.Working => 1,
+            _ => 2,
+        };
+
+        return merged
+            .OrderBy(x => ChildRank(x.Status))
+            .ThenByDescending(x => x.StartedUtc)
+            .ToList();
+    }
+
+    private static void ElevateFromChildren(
+        IReadOnlyList<SubagentInfo> children,
+        ref SessionStatus status,
+        out SubagentInfo? leadSub,
+        out SubagentInfo? leadBg,
+        out int workingSubs,
+        out int workingBg)
+    {
+        leadSub = null;
+        leadBg = null;
+        workingSubs = 0;
+        workingBg = 0;
+
+        foreach (var item in children)
+        {
+            bool isBg = IsBackgroundChild(item);
+            if (item.Status == SessionStatus.NeedsYou)
+            {
+                if (status != SessionStatus.NeedsYou) status = SessionStatus.NeedsYou;
+                if (isBg) leadBg ??= item;
+                else leadSub ??= item;
+            }
+            else if (item.Status == SessionStatus.Working)
+            {
+                if (status == SessionStatus.Finished) status = SessionStatus.Working;
+                if (isBg)
+                {
+                    workingBg++;
+                    leadBg ??= item;
+                }
+                else
+                {
+                    workingSubs++;
+                    leadSub ??= item;
+                }
+            }
+        }
+    }
+
+    private static string? DescribeChildActivity(
+        SubagentInfo? leadSub,
+        SubagentInfo? leadBg,
+        int workingSubs,
+        int workingBg)
+    {
+        if (leadSub?.Status == SessionStatus.NeedsYou)
+            return "Subagent waiting: " + leadSub.Title;
+        if (workingSubs > 0 && workingBg > 0)
+        {
+            var subPart = workingSubs == 1 ? "1 subagent" : $"{workingSubs} subagents";
+            var bgPart = workingBg == 1 ? "1 bg cmd" : $"{workingBg} bg cmds";
+            return $"{subPart} · {bgPart} running";
+        }
+        if (workingBg > 1)
+            return $"{workingBg} background commands running";
+        if (workingBg == 1 && leadBg is not null)
+            return (leadBg.Agent == "bg-monitor" ? "Monitor: " : "Background cmd: ") + leadBg.Title;
+        if (workingSubs > 1)
+            return $"{workingSubs} subagents running";
+        if (workingSubs == 1 && leadSub is not null)
+            return "Subagent: " + leadSub.Title;
+        return null;
+    }
+
+    /// <summary>
+    /// Incrementally scans a Claude transcript for background commands (<c>Bash</c> with
+    /// <c>run_in_background</c> or user-backgrounded shells) and <c>Monitor</c> watches,
+    /// returning currently running (and recently completed) items as <see cref="SubagentInfo"/>.
+    /// Zero disk I/O on unchanged polls; never throws.
+    /// </summary>
+    internal static List<SubagentInfo> CollectBackgroundCommands(
+        string transcriptPath,
+        DateTime nowUtc,
+        DateTime? minStartedUtc,
+        out DateTime latestActivityUtc)
+    {
+        latestActivityUtc = DateTime.MinValue;
+        var results = new List<(SubagentInfo Info, DateTime ActivityUtc)>();
+
+        try
+        {
+            var state = BgTaskCache.GetOrAdd(transcriptPath, _ => new BgScanState());
+            lock (state.Gate)
+            {
+                AdvanceBackgroundScan(transcriptPath, state);
+
+                foreach (var task in state.Active.Values)
+                {
+                    if (minStartedUtc is { } minStart && task.StartedUtc < minStart.AddSeconds(-15))
+                        continue;
+
+                    if (task.Kind == "bg-monitor" && task.TimeoutMs > 0
+                        && nowUtc > task.StartedUtc.AddMilliseconds(task.TimeoutMs).AddMinutes(2))
+                        continue;
+
+                    var taskActivity = task.StartedUtc;
+                    if (!string.IsNullOrEmpty(task.OutputPath))
+                    {
+                        try
+                        {
+                            if (File.Exists(task.OutputPath))
+                            {
+                                var outMtime = File.GetLastWriteTimeUtc(task.OutputPath);
+                                if (outMtime > taskActivity && outMtime <= nowUtc.AddMinutes(1))
+                                    taskActivity = outMtime;
+                            }
+                        }
+                        catch { }
+                    }
+
+                    if (taskActivity > nowUtc) taskActivity = nowUtc;
+                    if (nowUtc - taskActivity > BgCommandMax) continue;
+
+                    if (taskActivity > latestActivityUtc) latestActivityUtc = taskActivity;
+                    results.Add((
+                        new SubagentInfo(task.Id, task.Title, task.Kind, null, SessionStatus.Working, task.StartedUtc),
+                        taskActivity));
+                }
+
+                foreach (var task in state.Finished.Values)
+                {
+                    if (minStartedUtc is { } minStart && task.StartedUtc < minStart.AddSeconds(-15))
+                        continue;
+                    var finUtc = task.FinishedUtc ?? task.StartedUtc;
+                    if (finUtc > nowUtc) finUtc = nowUtc;
+                    if (nowUtc - finUtc > IdleKeep) continue;
+
+                    if (finUtc > latestActivityUtc) latestActivityUtc = finUtc;
+                    results.Add((
+                        new SubagentInfo(task.Id, task.Title, task.Kind, null, SessionStatus.Finished, task.StartedUtc),
+                        finUtc));
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            AppLog.Write("sessions: bg command scan failed: " + ex.Message);
+        }
+
+        static int Rank(SessionStatus s) => s switch
+        {
+            SessionStatus.NeedsYou => 0,
+            SessionStatus.Working => 1,
+            _ => 2,
+        };
+
+        return results
+            .OrderBy(x => Rank(x.Info.Status))
+            .ThenByDescending(x => x.ActivityUtc)
+            .Select(x => x.Info)
+            .ToList();
+    }
+
+    private static void AdvanceBackgroundScan(string transcriptPath, BgScanState state)
+    {
+        using var fs = new FileStream(
+            transcriptPath, FileMode.Open, FileAccess.Read,
+            FileShare.ReadWrite | FileShare.Delete);
+        long size = fs.Length;
+        if (size < state.Offset)
+        {
+            state.Offset = 0;
+            state.ToolUses.Clear();
+            state.Active.Clear();
+            state.Finished.Clear();
+        }
+        if (size == state.Offset) return;
+
+        fs.Position = state.Offset;
+        long consumed = state.Offset;
+        var buf = ArrayPool<byte>.Shared.Rent(SpendWindowBytes);
+        try
+        {
+            int held = 0;
+            while (true)
+            {
+                int read = fs.Read(buf, held, buf.Length - held);
+                if (read <= 0) break;
+                int end = held + read;
+                int lineStart = 0;
+                while (true)
+                {
+                    int nl = Array.IndexOf(buf, (byte)'\n', lineStart, end - lineStart);
+                    if (nl < 0) break;
+                    ProcessBgLine(buf, lineStart, nl - lineStart, state);
+                    consumed += nl - lineStart + 1;
+                    lineStart = nl + 1;
+                }
+                held = end - lineStart;
+                if (held > 0 && lineStart > 0) Buffer.BlockCopy(buf, lineStart, buf, 0, held);
+                if (held == buf.Length)
+                {
+                    consumed += held;
+                    held = 0;
+                }
+            }
+            if (held > 0)
+            {
+                // If the file ends without a trailing newline (common in unit tests / last write),
+                // try parsing it only when it looks like a complete JSON object ending in '}'.
+                int trimmedEnd = held;
+                while (trimmedEnd > 0 && IsBlank(buf[trimmedEnd - 1])) trimmedEnd--;
+                if (trimmedEnd > 1 && buf[trimmedEnd - 1] == (byte)'}')
+                {
+                    ProcessBgLine(buf, 0, trimmedEnd, state);
+                    consumed += held;
+                }
+            }
+        }
+        finally { ArrayPool<byte>.Shared.Return(buf); }
+        state.Offset = consumed;
+    }
+
+    private static void ProcessBgLine(byte[] buffer, int offset, int length, BgScanState state)
+    {
+        if (length < 16) return;
+        var span = buffer.AsSpan(offset, length);
+
+        bool maybeToolUse = span.IndexOf(ToolUseNeedle) >= 0
+            && (span.IndexOf(BashNameNeedle) >= 0
+                || span.IndexOf(PowerShellNameNeedle) >= 0
+                || span.IndexOf(MonitorNameNeedle) >= 0
+                || span.IndexOf(TaskStopNameNeedle) >= 0
+                || span.IndexOf(KillShellNameNeedle) >= 0);
+        bool maybeBgStart = span.IndexOf(BgTaskIdNeedle) >= 0
+            || span.IndexOf(TaskIdFieldNeedle) >= 0
+            || span.IndexOf(MonitorStartedNeedle) >= 0
+            || span.IndexOf(BgRunningTextNeedle) >= 0;
+        bool maybeNotif = span.IndexOf(TaskNotifNeedle) >= 0;
+
+        if (!maybeToolUse && !maybeBgStart && !maybeNotif) return;
+
+        try
+        {
+            using var doc = JsonDocument.Parse(new ReadOnlyMemory<byte>(buffer, offset, length));
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object) return;
+
+            var type = GetString(root, "type");
+            var ts = ParseTimestamp(root, "timestamp") ?? DateTime.UtcNow;
+
+            if (type == "assistant" && maybeToolUse && MessageContent(root) is { } content)
+            {
+                foreach (var block in content.EnumerateArray())
+                {
+                    if (GetString(block, "type") != "tool_use") continue;
+                    var name = GetString(block, "name");
+                    if (string.IsNullOrEmpty(name)) continue;
+
+                    if (name is "TaskStop" or "KillShell")
+                    {
+                        if (block.TryGetProperty("input", out var stopIn) && stopIn.ValueKind == JsonValueKind.Object)
+                        {
+                            var stopId = GetString(stopIn, "task_id") ?? GetString(stopIn, "shell_id");
+                            if (!string.IsNullOrEmpty(stopId))
+                                MarkBgFinished(state, stopId, ts);
+                        }
+                        continue;
+                    }
+
+                    if (name is not ("Bash" or "PowerShell" or "Monitor")) continue;
+                    var id = GetString(block, "id");
+                    if (string.IsNullOrEmpty(id)) continue;
+
+                    string? desc = null, cmd = null;
+                    if (block.TryGetProperty("input", out var inp) && inp.ValueKind == JsonValueKind.Object)
+                    {
+                        desc = GetString(inp, "description");
+                        cmd = GetString(inp, "command");
+                    }
+                    if (state.ToolUses.Count > 512) state.ToolUses.Clear();
+                    state.ToolUses[id] = new BgToolMeta(name, desc, cmd, ts);
+                }
+                return;
+            }
+
+            if (type == "queue-operation" && maybeNotif)
+            {
+                var op = GetString(root, "operation");
+                if (op is "enqueue" or null)
+                    HandleTaskNotificationText(GetString(root, "content"), ts, state);
+                return;
+            }
+
+            if (type == "user")
+            {
+                // 1. Check <task-notification> delivered as a user message.
+                if (maybeNotif && root.TryGetProperty("message", out var msgObj) && msgObj.ValueKind == JsonValueKind.Object)
+                {
+                    if (msgObj.TryGetProperty("content", out var mc))
+                    {
+                        if (mc.ValueKind == JsonValueKind.String)
+                            HandleTaskNotificationText(mc.GetString(), ts, state);
+                        else if (mc.ValueKind == JsonValueKind.Array)
+                        {
+                            foreach (var b in mc.EnumerateArray())
+                                if (GetString(b, "type") == "text")
+                                    HandleTaskNotificationText(GetString(b, "text"), ts, state);
+                        }
+                    }
+                }
+
+                // 2. Check background command / monitor start in toolUseResult or tool_result text.
+                if (maybeBgStart)
+                {
+                    string? toolUseId = null;
+                    string? toolResultText = null;
+                    if (MessageContent(root) is { } uContent)
+                    {
+                        foreach (var b in uContent.EnumerateArray())
+                        {
+                            if (GetString(b, "type") != "tool_result") continue;
+                            toolUseId ??= GetString(b, "tool_use_id");
+                            if (b.TryGetProperty("content", out var trc) && trc.ValueKind == JsonValueKind.String)
+                                toolResultText = trc.GetString();
+                            break;
+                        }
+                    }
+
+                    string? bgId = null;
+                    string? kind = null;
+                    string? outputPath = null;
+                    long timeoutMs = 0;
+
+                    if (root.TryGetProperty("toolUseResult", out var tur) && tur.ValueKind == JsonValueKind.Object)
+                    {
+                        if (GetString(tur, "backgroundTaskId") is { Length: > 0 } btid)
+                        {
+                            bgId = btid;
+                            kind = "bg-cmd";
+                            outputPath = GetString(tur, "backgroundOutputPath");
+                        }
+                        else if (GetString(tur, "taskId") is { Length: > 0 } mtid)
+                        {
+                            bool isMonitor = (toolUseId is not null
+                                    && state.ToolUses.TryGetValue(toolUseId, out var tm)
+                                    && tm.ToolName == "Monitor")
+                                || (toolResultText?.Contains("Monitor started", StringComparison.OrdinalIgnoreCase) == true);
+                            if (isMonitor)
+                            {
+                                bgId = mtid;
+                                kind = "bg-monitor";
+                                timeoutMs = GetLong(tur, "timeoutMs");
+                            }
+                        }
+                    }
+
+                    if (bgId is null && !string.IsNullOrEmpty(toolResultText))
+                    {
+                        var mCmd = BgCmdTextRegex.Match(toolResultText);
+                        if (mCmd.Success)
+                        {
+                            bgId = mCmd.Groups[1].Value;
+                            kind = "bg-cmd";
+                        }
+                        else
+                        {
+                            var mMon = MonitorStartTextRegex.Match(toolResultText);
+                            if (mMon.Success)
+                            {
+                                bgId = mMon.Groups[1].Value;
+                                kind = "bg-monitor";
+                            }
+                        }
+                    }
+
+                    if (!string.IsNullOrEmpty(bgId) && kind is not null)
+                    {
+                        BgToolMeta meta = default;
+                        if (toolUseId is not null) state.ToolUses.TryGetValue(toolUseId, out meta);
+                        var title = Excerpt(meta.Description, 60)
+                            ?? (!string.IsNullOrWhiteSpace(meta.Command) ? ShortCommand(meta.Command!) : null)
+                            ?? (kind == "bg-monitor" ? "Background monitor" : "Background command");
+
+                        state.Finished.Remove(bgId);
+                        state.Active[bgId] = new BgTaskRecord
+                        {
+                            Id = bgId,
+                            Kind = kind,
+                            Title = title,
+                            OutputPath = outputPath,
+                            TimeoutMs = timeoutMs,
+                            StartedUtc = ts,
+                        };
+                    }
+                }
+            }
+        }
+        catch (JsonException) { }
+    }
+
+    private static void HandleTaskNotificationText(string? text, DateTime ts, BgScanState state)
+    {
+        if (string.IsNullOrEmpty(text) || !text.Contains("<task-notification>", StringComparison.Ordinal))
+            return;
+
+        var idMatch = TaskNotifIdRegex.Match(text);
+        if (!idMatch.Success) return;
+        var taskId = idMatch.Groups[1].Value;
+
+        bool terminal = false;
+        var statusMatch = TaskNotifStatusRegex.Match(text);
+        if (statusMatch.Success)
+        {
+            var st = statusMatch.Groups[1].Value.Trim().ToLowerInvariant();
+            if (st is not ("running" or "pending" or "in_progress" or "started"))
+                terminal = true;
+        }
+        else if (text.Contains("Monitor expired", StringComparison.OrdinalIgnoreCase)
+                 || text.Contains("Monitor stopped", StringComparison.OrdinalIgnoreCase))
+        {
+            terminal = true;
+        }
+
+        if (terminal) MarkBgFinished(state, taskId, ts);
+    }
+
+    private static void MarkBgFinished(BgScanState state, string taskId, DateTime finishedUtc)
+    {
+        if (state.Active.Remove(taskId, out var task))
+        {
+            task.FinishedUtc = finishedUtc;
+            if (state.Finished.Count > 64) state.Finished.Clear();
+            state.Finished[taskId] = task;
+        }
+    }
+
+    private static DateTime? ParseFileTimeUtc(JsonElement obj, string name)
+    {
+        if (obj.ValueKind != JsonValueKind.Object || !obj.TryGetProperty(name, out var val)) return null;
+        long ft = 0;
+        if (val.ValueKind == JsonValueKind.String)
+        {
+            if (!long.TryParse(val.GetString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out ft))
+                return null;
+        }
+        else if (val.ValueKind == JsonValueKind.Number)
+        {
+            if (!val.TryGetInt64(out ft)) return null;
+        }
+        else return null;
+
+        // Valid Windows FILETIME after 1970-01-01
+        if (ft < 116_444_736_000_000_000L) return null;
+        try { return DateTime.FromFileTimeUtc(ft); }
+        catch { return null; }
     }
 
     /// <summary>Model name from the most recent assistant turn (message.model), or null.</summary>
