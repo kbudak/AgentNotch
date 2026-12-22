@@ -71,12 +71,26 @@ public partial class OverlayWindow
     private HwndSource? _hwndSource;
     private uint _taskbarCreatedMsg;
     private readonly DispatcherTimer _healthTimer;
+    private bool _suppressShowRecovery;
+    private int _recoveryRevision;
+    private long _lastPosRecoveryMs;
+    private DateTime _lastOccludedRecoveryUtc = DateTime.MinValue;
+    private DateTime _lastCloakedRecoveryUtc = DateTime.MinValue;
 
     /// <summary>Only set true by App.OnExit — blocks accidental Alt+F4 / WM_CLOSE from stranding the app invisible.</summary>
     public bool AllowClose { get; set; }
 
+    /// <summary>True while this window still has a valid live HWND and WPF PresentationSource.</summary>
+    public bool IsHandleHealthy =>
+        !AllowClose
+        && PresentationSource.FromVisual(this) is not null
+        && (_hwnd == IntPtr.Zero || NativeMethods.IsWindow(_hwnd));
+
     /// <summary>Fired when explorer.exe restarts so the tray icon can be re-registered.</summary>
     public event Action? TaskbarRecreated;
+
+    /// <summary>Fired when the Win32 HWND or WPF PresentationSource is lost and the overlay must be recreated.</summary>
+    public event Action<string>? SurfaceLost;
 
     private bool IsConsole => ThemeManager.Normalize(_vm?.Theme) == ThemeManager.Console;
     private bool IsMinimal => ThemeManager.Normalize(_vm?.Theme) == ThemeManager.Minimal;
@@ -122,12 +136,12 @@ public partial class OverlayWindow
         StateChanged += OnStateChanged;
         IsVisibleChanged += (_, _) => PublishPresentation();
 
-        // Lightweight self-healing check: DWM restarts, fullscreen games/videos, Win+D,
-        // or monitor sleep/wake can strip WS_EX_TOPMOST or hide the window without firing
-        // DisplaySettingsChanged. Does nothing unless state actually drifted.
+        // Lightweight self-healing watchdog: DWM restarts, Win+D, fullscreen transitions,
+        // virtual desktop cloaking, or monitor sleep/wake can bury, cloak, move off-screen,
+        // or blank out a layered WPF overlay without firing DisplaySettingsChanged.
         _healthTimer = new DispatcherTimer(DispatcherPriority.Background)
         {
-            Interval = TimeSpan.FromSeconds(10),
+            Interval = TimeSpan.FromSeconds(3),
         };
         _healthTimer.Tick += (_, _) => VerifyOverlayHealth();
         _healthTimer.Start();
@@ -181,32 +195,97 @@ public partial class OverlayWindow
     {
         if (msg == NativeMethods.WM_DISPLAYCHANGE || msg == NativeMethods.WM_DPICHANGED)
         {
-            ScheduleRecovery("display-change");
+            ScheduleRecovery("display-change", multiStage: true, refreshSurface: true);
+        }
+        else if (msg == NativeMethods.WM_DWMCOMPOSITIONCHANGED)
+        {
+            ScheduleRecovery("dwm-changed", multiStage: true, refreshSurface: true);
         }
         else if (_taskbarCreatedMsg != 0 && (uint)msg == _taskbarCreatedMsg)
         {
-            ScheduleRecovery("taskbar-recreated");
+            ScheduleRecovery("taskbar-recreated", multiStage: true, refreshSurface: true);
             try { TaskbarRecreated?.Invoke(); } catch { }
+        }
+        else if (msg == NativeMethods.WM_SHOWWINDOW && wParam == IntPtr.Zero && !_suppressShowRecovery && !AllowClose && IsLoaded)
+        {
+            ScheduleRecovery("unexpected-hide", multiStage: false, refreshSurface: false);
+        }
+        else if (msg == NativeMethods.WM_WINDOWPOSCHANGED && !_suppressShowRecovery && !AllowClose && IsLoaded && _hwnd != IntPtr.Zero)
+        {
+            long now = Environment.TickCount64;
+            if (now - _lastPosRecoveryMs >= 250
+                && (!NativeMethods.HasTopmostStyle(_hwnd) || !NativeMethods.IsWindowVisible(_hwnd) || NativeMethods.IsIconic(_hwnd)))
+            {
+                _lastPosRecoveryMs = now;
+                ScheduleRecovery("pos-demoted", multiStage: false, refreshSurface: false);
+            }
         }
         return IntPtr.Zero;
     }
 
-    /// <summary>Brings the notch back if hidden, minimized, off-screen, or knocked out of topmost Z-order.</summary>
-    public void EnsureVisibleAndTopmost(string? reason = null)
+    /// <summary>Brings the notch back if hidden, minimized, cloaked, off-screen, blanked, or knocked out of topmost Z-order.</summary>
+    public void EnsureVisibleAndTopmost(string? reason = null, bool forceSurfaceRefresh = false)
     {
         try
         {
             if (AllowClose) return;
+
+            if (IsLoaded && (PresentationSource.FromVisual(this) is null || (_hwnd != IntPtr.Zero && !NativeMethods.IsWindow(_hwnd))))
+            {
+                AppLog.Write($"overlay: handle/source lost ({reason ?? "check"}) — requesting recreate");
+                try { SurfaceLost?.Invoke(reason ?? "handle-lost"); } catch { }
+                return;
+            }
+
             if (WindowState != WindowState.Normal)
                 WindowState = WindowState.Normal;
             if (!IsVisible)
                 Show();
             if (Opacity < 1)
                 Opacity = 1;
+            if (NotchPanel.Visibility != Visibility.Visible)
+                NotchPanel.Visibility = Visibility.Visible;
+            if (NotchPanel.Opacity < 1)
+                NotchPanel.Opacity = 1;
+
+            // Repair collapsed/corrupted geometry (e.g. interrupted animation or stale DPI resize).
+            if (IsLoaded && (!double.IsFinite(Width) || !double.IsFinite(Height)
+                             || Width < 80 || Height < 30
+                             || NotchPanel.ActualWidth < 40 || NotchPanel.ActualHeight < 16))
+            {
+                ApplyThemeGeometry();
+            }
+
             Topmost = true;
             Recenter();
+
             if (_hwnd != IntPtr.Zero)
-                NativeMethods.MakeOverlay(_hwnd);
+            {
+                if (forceSurfaceRefresh)
+                {
+                    // Avoid visible blink if the user is actively hovering/reading the open panel,
+                    // unless recovery was explicitly triggered for cloaking/user-request/display-reset.
+                    bool bounce = !_open || reason is "tray-click" or "tray-menu" or "tray-double-click"
+                                  or "second-instance" or "cloaked" or "display-change" or "dwm-changed" or "power-resume";
+                    if (bounce)
+                    {
+                        _suppressShowRecovery = true;
+                        try { NativeMethods.BounceLayeredVisibility(_hwnd); }
+                        finally { _suppressShowRecovery = false; }
+                    }
+                    else
+                    {
+                        NativeMethods.MakeOverlay(_hwnd, forceZOrderReset: true);
+                    }
+                    InvalidateVisual();
+                    UpdateLayout();
+                }
+                else
+                {
+                    NativeMethods.MakeOverlay(_hwnd, forceZOrderReset: true);
+                }
+            }
+
             if (!string.IsNullOrEmpty(reason))
                 AppLog.Write($"overlay: restored ({reason})");
         }
@@ -221,12 +300,85 @@ public partial class OverlayWindow
         try
         {
             if (AllowClose || !IsLoaded) return;
-            bool drifted = !IsVisible
-                           || WindowState != WindowState.Normal
-                           || !double.IsFinite(Left) || !double.IsFinite(Top)
-                           || (_hwnd != IntPtr.Zero && (!NativeMethods.IsWindowVisible(_hwnd) || !NativeMethods.HasTopmostStyle(_hwnd)));
-            if (drifted)
-                EnsureVisibleAndTopmost("health-check");
+
+            bool handleValid = PresentationSource.FromVisual(this) is not null
+                               && (_hwnd == IntPtr.Zero || NativeMethods.IsWindow(_hwnd));
+            bool nativeVisible = _hwnd == IntPtr.Zero || NativeMethods.IsWindowVisible(_hwnd);
+            bool iconic = _hwnd != IntPtr.Zero && NativeMethods.IsIconic(_hwnd);
+            bool hasTopmost = _hwnd == IntPtr.Zero || NativeMethods.HasTopmostStyle(_hwnd);
+            int cloaked = _hwnd != IntPtr.Zero ? NativeMethods.GetCloakedState(_hwnd) : 0;
+            NativeMethods.RECT nativeRect = default;
+            bool hasNativeRect = _hwnd != IntPtr.Zero && NativeMethods.GetWindowRect(_hwnd, out nativeRect);
+            bool hasMonRect = NativeMethods.TryGetPrimaryMonitorRect(out var monRect);
+            bool occluded = _hwnd != IntPtr.Zero && nativeVisible && !iconic && cloaked == 0
+                            && NativeMethods.IsOccludedInZOrder(_hwnd);
+
+            var snapshot = new OverlayHealthSnapshot(
+                HandleValid: handleValid,
+                IsVisible: IsVisible,
+                IsNativeVisible: nativeVisible,
+                IsNormalState: WindowState == WindowState.Normal,
+                IsIconic: iconic,
+                Opacity: Opacity,
+                Left: Left,
+                Top: Top,
+                Width: Width,
+                Height: Height,
+                PanelVisible: NotchPanel.Visibility == Visibility.Visible,
+                PanelOpacity: NotchPanel.Opacity,
+                PanelActualWidth: NotchPanel.ActualWidth,
+                PanelActualHeight: NotchPanel.ActualHeight,
+                HasTopmostStyle: hasTopmost,
+                CloakedState: cloaked,
+                IsOccluded: occluded,
+                HasNativeRect: hasNativeRect,
+                NativeLeft: nativeRect.Left,
+                NativeTop: nativeRect.Top,
+                NativeRight: nativeRect.Right,
+                NativeBottom: nativeRect.Bottom,
+                HasMonitorRect: hasMonRect,
+                MonitorLeft: monRect.Left,
+                MonitorTop: monRect.Top,
+                MonitorRight: monRect.Right,
+                MonitorBottom: monRect.Bottom);
+
+            var drift = OverlayHealthEvaluator.DetectDrift(snapshot);
+            if (drift is null)
+            {
+                _lastOccludedRecoveryUtc = DateTime.MinValue;
+                _lastCloakedRecoveryUtc = DateTime.MinValue;
+                return;
+            }
+
+            if (drift == "handle-lost")
+            {
+                AppLog.Write("overlay: health check detected lost handle/source — requesting recreate");
+                try { SurfaceLost?.Invoke("health-handle-lost"); } catch { }
+                return;
+            }
+
+            var nowUtc = DateTime.UtcNow;
+            if (drift == "zorder-occluded")
+            {
+                // Rate-limit repeated Z-order bounces against exclusive fullscreen games so we
+                // never fight DirectX every 3s, while still recovering on the very first tick
+                // whenever occlusion begins or after fullscreen exits.
+                if (nowUtc - _lastOccludedRecoveryUtc < TimeSpan.FromSeconds(12)) return;
+                _lastOccludedRecoveryUtc = nowUtc;
+                EnsureVisibleAndTopmost("health-zorder-occluded", forceSurfaceRefresh: false);
+                return;
+            }
+
+            if (drift == "cloaked")
+            {
+                if (nowUtc - _lastCloakedRecoveryUtc < TimeSpan.FromSeconds(12)) return;
+                _lastCloakedRecoveryUtc = nowUtc;
+                EnsureVisibleAndTopmost("cloaked", forceSurfaceRefresh: true);
+                return;
+            }
+
+            bool needSurfaceRefresh = drift is "off-screen" or "hidden" or "minimized" or "panel-collapsed" or "size-collapsed";
+            EnsureVisibleAndTopmost("health-" + drift, forceSurfaceRefresh: needSurfaceRefresh);
         }
         catch (Exception ex)
         {
@@ -238,13 +390,13 @@ public partial class OverlayWindow
     {
         PublishPresentation();
         if (!AllowClose && WindowState != WindowState.Normal)
-            EnsureVisibleAndTopmost("state-changed");
+            EnsureVisibleAndTopmost("state-changed", forceSurfaceRefresh: true);
     }
 
     private void OnPowerModeChanged(object? sender, PowerModeChangedEventArgs e)
     {
         if (e.Mode == PowerModes.Resume)
-            ScheduleRecovery("power-resume");
+            ScheduleRecovery("power-resume", multiStage: true, refreshSurface: true);
     }
 
     private void OnSessionSwitch(object? sender, SessionSwitchEventArgs e)
@@ -252,15 +404,38 @@ public partial class OverlayWindow
         if (e.Reason is SessionSwitchReason.SessionUnlock
             or SessionSwitchReason.ConsoleConnect
             or SessionSwitchReason.RemoteConnect)
-            ScheduleRecovery("session-" + e.Reason);
+            ScheduleRecovery("session-" + e.Reason, multiStage: true, refreshSurface: true);
     }
 
-    private void ScheduleRecovery(string reason)
+    private void ScheduleRecovery(string reason, bool multiStage = false, bool refreshSurface = false)
     {
         try
         {
             if (AllowClose) return;
-            Dispatcher.BeginInvoke(DispatcherPriority.Normal, () => EnsureVisibleAndTopmost(reason));
+            int rev = ++_recoveryRevision;
+            Dispatcher.BeginInvoke(DispatcherPriority.Normal, () => EnsureVisibleAndTopmost(reason, refreshSurface));
+
+            if (!multiStage) return;
+
+            // Display/sleep/DWM transitions on Windows 10/11 often settle 500–2000ms AFTER
+            // the initial WM_DISPLAYCHANGE / PowerResume message. Re-assert geometry, Z-order,
+            // and layered surface commit once Windows finishes re-initializing the desktop.
+            foreach (var delayMs in new[] { 650, 2000 })
+            {
+                _ = Task.Delay(delayMs).ContinueWith(_ =>
+                {
+                    if (AllowClose || rev != _recoveryRevision) return;
+                    try
+                    {
+                        Dispatcher.BeginInvoke(DispatcherPriority.Normal, () =>
+                        {
+                            if (AllowClose || rev != _recoveryRevision) return;
+                            EnsureVisibleAndTopmost(reason + $"+{delayMs}ms", forceSurfaceRefresh: refreshSurface && delayMs == 650);
+                        });
+                    }
+                    catch { }
+                }, TaskScheduler.Default);
+            }
         }
         catch (Exception ex)
         {
@@ -592,24 +767,124 @@ public partial class OverlayWindow
 
     private void OnDisplaySettingsChanged(object? sender, EventArgs e)
     {
-        ScheduleRecovery("display-settings-changed");
+        ScheduleRecovery("display-settings-changed", multiStage: true, refreshSurface: true);
     }
 
     private void Recenter()
     {
         try
         {
-            double screenWidth = SystemParameters.PrimaryScreenWidth;
-            if (!double.IsFinite(screenWidth) || screenWidth < 200) return;
+            double monLeft = 0;
+            double monTop = 0;
+            double monWidth = SystemParameters.PrimaryScreenWidth;
+
+            // Prefer actual Win32 primary monitor bounds converted through the live DPI
+            // matrix — SystemParameters.PrimaryScreenWidth can lag behind display/DPI switches.
+            if (NativeMethods.TryGetPrimaryMonitorRect(out var phys))
+            {
+                var source = PresentationSource.FromVisual(this);
+                if (source?.CompositionTarget is { } target)
+                {
+                    var tl = target.TransformFromDevice.Transform(new Point(phys.Left, phys.Top));
+                    var br = target.TransformFromDevice.Transform(new Point(phys.Right, phys.Bottom));
+                    if (double.IsFinite(tl.X) && double.IsFinite(tl.Y) && double.IsFinite(br.X) && br.X - tl.X >= 200)
+                    {
+                        monLeft = tl.X;
+                        monTop = tl.Y;
+                        monWidth = br.X - tl.X;
+                    }
+                }
+            }
+
+            if (!double.IsFinite(monWidth) || monWidth < 200) return;
+
+            double w = double.IsFinite(Width) && Width > 0 ? Width : IslandWindowWidth;
             // The panel is centred inside the fixed-width window, so aligning the
             // window's centre to a fraction of the screen places the pill there.
             double frac = _vm?.Position switch { "left" => 0.20, "right" => 0.80, _ => 0.50 };
-            Left = Math.Round(screenWidth * frac - Width / 2.0);
-            Top = 0; // the notch hangs off the top edge, flush with it
+            double targetLeft = Math.Round(monLeft + monWidth * frac - w / 2.0);
+
+            // Clamp so the visible pill (inset 28px from window gutters) can never drift off-screen.
+            double minLeft = monLeft - 28;
+            double maxLeft = monLeft + monWidth - w + 28;
+            if (maxLeft >= minLeft)
+                targetLeft = Math.Clamp(targetLeft, minLeft, maxLeft);
+
+            Left = targetLeft;
+            Top = Math.Round(monTop); // the notch hangs off the top edge, flush with it
         }
         catch (Exception ex)
         {
             AppLog.Write("overlay recenter: " + ex.Message);
         }
+    }
+}
+
+/// <summary>Snapshot of WPF + Win32 visibility signals checked by the overlay watchdog.</summary>
+internal readonly record struct OverlayHealthSnapshot(
+    bool HandleValid,
+    bool IsVisible,
+    bool IsNativeVisible,
+    bool IsNormalState,
+    bool IsIconic,
+    double Opacity,
+    double Left,
+    double Top,
+    double Width,
+    double Height,
+    bool PanelVisible,
+    double PanelOpacity,
+    double PanelActualWidth,
+    double PanelActualHeight,
+    bool HasTopmostStyle,
+    int CloakedState,
+    bool IsOccluded,
+    bool HasNativeRect,
+    int NativeLeft,
+    int NativeTop,
+    int NativeRight,
+    int NativeBottom,
+    bool HasMonitorRect,
+    int MonitorLeft,
+    int MonitorTop,
+    int MonitorRight,
+    int MonitorBottom);
+
+/// <summary>Pure, unit-tested drift classifier for <see cref="OverlayWindow"/>.</summary>
+internal static class OverlayHealthEvaluator
+{
+    public static string? DetectDrift(OverlayHealthSnapshot s)
+    {
+        if (!s.HandleValid) return "handle-lost";
+        if (!s.IsVisible || !s.IsNativeVisible) return "hidden";
+        if (!s.IsNormalState || s.IsIconic) return "minimized";
+        if (!double.IsFinite(s.Opacity) || s.Opacity < 0.99) return "opacity";
+        if (!double.IsFinite(s.Width) || !double.IsFinite(s.Height) || s.Width < 80 || s.Height < 30)
+            return "size-collapsed";
+        if (!s.PanelVisible || !double.IsFinite(s.PanelOpacity) || s.PanelOpacity < 0.99
+            || s.PanelActualWidth < 40 || s.PanelActualHeight < 16)
+            return "panel-collapsed";
+        if (!double.IsFinite(s.Left) || !double.IsFinite(s.Top))
+            return "off-screen";
+
+        if (s.HasNativeRect)
+        {
+            int nw = s.NativeRight - s.NativeLeft;
+            int nh = s.NativeBottom - s.NativeTop;
+            if (nw <= 10 || nh <= 10) return "size-collapsed";
+
+            if (s.HasMonitorRect)
+            {
+                bool horizontallyOff = s.NativeRight <= s.MonitorLeft + 40 || s.NativeLeft >= s.MonitorRight - 40;
+                bool verticallyOff = Math.Abs(s.NativeTop - s.MonitorTop) > 16;
+                if (horizontallyOff || verticallyOff)
+                    return "off-screen";
+            }
+        }
+
+        if (s.CloakedState != 0) return "cloaked";
+        if (!s.HasTopmostStyle) return "lost-topmost";
+        if (s.IsOccluded) return "zorder-occluded";
+        return null;
     }
 }

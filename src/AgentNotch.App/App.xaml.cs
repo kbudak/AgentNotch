@@ -160,6 +160,8 @@ public partial class App : Application
         // other low-priority work or the pill stays visually idle while logs say Working.
         _watcher.SessionsChanged += list => Dispatcher.BeginInvoke(DispatcherPriority.Normal, () =>
         {
+            if (_overlay is null || !_overlay.IsHandleHealthy)
+                EnsureOverlayAliveAndVisible("watcher-handle-lost", forceRecreate: true);
             _vm!.UpdateSessions(list);
             // Piggyback on the session poll: refresh limits (throttled internally)
             // and publish whatever snapshot the client currently holds.
@@ -179,23 +181,36 @@ public partial class App : Application
     private void CreateOverlay()
     {
         _hotkeys?.Dispose();
+        if (_overlay is not null)
+        {
+            _overlay.AllowClose = true;
+            _overlay.TaskbarRecreated -= RefreshTrayVisibility;
+            _overlay.SurfaceLost -= OnOverlaySurfaceLost;
+            try { _overlay.Close(); } catch { }
+        }
         _overlay = new OverlayWindow { DataContext = _vm };
         _overlay.TaskbarRecreated += RefreshTrayVisibility;
+        _overlay.SurfaceLost += OnOverlaySurfaceLost;
         _overlay.Show();
         _hotkeys = new HotkeyManager(_overlay, _vm!);
     }
 
-    private void EnsureOverlayAliveAndVisible(string reason)
+    private void OnOverlaySurfaceLost(string reason)
+    {
+        Dispatcher.BeginInvoke(DispatcherPriority.Normal, () => EnsureOverlayAliveAndVisible(reason, forceRecreate: true));
+    }
+
+    private void EnsureOverlayAliveAndVisible(string reason, bool forceRecreate = false)
     {
         try
         {
-            if (_overlay is null || PresentationSource.FromVisual(_overlay) is null)
+            if (forceRecreate || _overlay is null || !_overlay.IsHandleHealthy)
             {
                 AppLog.Write($"overlay: recreating window ({reason})");
                 CreateOverlay();
                 return;
             }
-            _overlay.EnsureVisibleAndTopmost(reason);
+            _overlay.EnsureVisibleAndTopmost(reason, forceSurfaceRefresh: true);
         }
         catch (Exception ex)
         {
@@ -331,6 +346,7 @@ public partial class App : Application
         {
             _explicitQuit = true;
             _exitReason = "tray-quit";
+            if (_overlay is not null) _overlay.AllowClose = true;
             Shutdown();
         };
 
@@ -611,6 +627,7 @@ public partial class App : Application
             {
                 _overlay.AllowClose = true;
                 _overlay.TaskbarRecreated -= RefreshTrayVisibility;
+                _overlay.SurfaceLost -= OnOverlaySurfaceLost;
                 try { _overlay.Close(); } catch { }
             }
             _hotkeys?.Dispose();
