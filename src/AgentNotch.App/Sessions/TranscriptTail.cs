@@ -550,7 +550,7 @@ public static class TranscriptTail
     /// Appending to a transcript never changes it; <see cref="InvalidateTranscriptMap"/>
     /// covers the create/delete/rename that does.
     /// </summary>
-    private static readonly TimeSpan MapTtl = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan MapTtl = TimeSpan.FromSeconds(25);
 
     private static readonly object MapGate = new();
     private static Dictionary<string, string>? _map;

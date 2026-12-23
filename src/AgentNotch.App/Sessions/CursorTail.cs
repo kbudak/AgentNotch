@@ -54,8 +54,12 @@ public static class CursorTail
                 if (session is null) { skippedNull++; continue; }
 
                 session = ElevateWithSubagents(file.Path, file.ProjectSlug, session, tailBytes, nowUtc);
+                session = WithFreshUsage(session, CursorUsageClient.LatestUsage, CursorUsageClient.LatestModel);
                 if (file.ActivityMtimeUtc > session.LastActivityUtc)
+                {
+                    session = session.ShallowCopy();
                     session.LastActivityUtc = file.ActivityMtimeUtc;
+                }
 
                 var keep = session.Status is SessionStatus.Working or SessionStatus.NeedsYou
                     ? WorkingKeep
@@ -199,8 +203,8 @@ public static class CursorTail
                         Agent = parent.Agent,
                         Host = parent.Host,
                         HostLabel = parent.HostLabel,
-                        Model = parent.Model ?? CursorUsageClient.LatestModel ?? "Composer",
-                        Usage = parent.Usage.Count > 0 ? parent.Usage : CursorUsageClient.LatestUsage,
+                        Model = CursorUsageClient.LatestModel ?? parent.Model ?? "Composer",
+                        Usage = CursorUsageClient.LatestUsage is { Count: > 0 } cu ? cu : parent.Usage,
                         Cwd = string.IsNullOrEmpty(parent.Cwd) ? child.Cwd : parent.Cwd,
                         ProjectName = parent.ProjectName,
                         Entrypoint = parent.Entrypoint,
@@ -266,6 +270,36 @@ public static class CursorTail
         }
     }
 
+    /// <summary>
+    /// Attaches fresh Cursor usage/model onto a cached session without mutating the cached instance.
+    /// </summary>
+    internal static AgentSession WithFreshUsage(
+        AgentSession session,
+        IReadOnlyList<UsageWindow> latestUsage,
+        string? latestModel)
+    {
+        var nextUsage = latestUsage.Count > 0 ? latestUsage : session.Usage;
+        var nextModel = !string.IsNullOrWhiteSpace(latestModel) ? latestModel : session.Model;
+
+        bool usageChanged = !UsageEqual(session.Usage, nextUsage);
+        bool modelChanged = !string.Equals(session.Model, nextModel, StringComparison.Ordinal);
+        if (!usageChanged && !modelChanged) return session;
+
+        var copy = session.ShallowCopy();
+        copy.Usage = nextUsage;
+        copy.Model = nextModel;
+        return copy;
+    }
+
+    private static bool UsageEqual(IReadOnlyList<UsageWindow> a, IReadOnlyList<UsageWindow> b)
+    {
+        if (ReferenceEquals(a, b)) return true;
+        if (a.Count != b.Count) return false;
+        for (int i = 0; i < a.Count; i++)
+            if (a[i] != b[i]) return false;
+        return true;
+    }
+
     internal sealed record CacheEntry(DateTime MtimeUtc, long Size, AgentSession? Session);
 
     internal static readonly ConcurrentDictionary<string, CacheEntry> Cache =
@@ -305,7 +339,7 @@ public static class CursorTail
     /// that actually drive status are re-read every single tick.
     /// <see cref="InvalidateStructure"/> makes a new session appear at once.
     /// </summary>
-    private static readonly TimeSpan StructureTtl = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan StructureTtl = TimeSpan.FromSeconds(25);
 
     private static readonly object StructureGate = new();
     private static List<TranscriptSite>? _sites;

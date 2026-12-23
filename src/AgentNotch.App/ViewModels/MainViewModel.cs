@@ -44,8 +44,21 @@ public sealed record AgentMark(string Agent);
 /// </summary>
 public sealed class MainViewModel : INotifyPropertyChanged
 {
+    /// <summary>
+    /// Cadence for clock-only UI refreshes (session age, background subagent elapsed
+    /// duration, and rate-limit reset countdowns) so timers stay current without
+    /// rebuilding WPF row containers on every 2s poll.
+    /// </summary>
+    internal static readonly TimeSpan StatusRefreshInterval = TimeSpan.FromSeconds(25);
+
+    private sealed record RenderedSessionRow(string ContentKey, string ClockKey, DateTime RenderedAtUtc);
+
     private readonly List<PromptViewModel> _queue = new();
     private readonly HashSet<ApprovalTarget> _inFlightAllowTargets = new();
+    private readonly List<RenderedSessionRow> _renderedSessions = new();
+    private string _renderedUsageContentKey = "";
+    private string _renderedUsageClockKey = "";
+    private DateTime _usageRenderedAtUtc = DateTime.MinValue;
     private readonly Integration.AppConfig _config = Integration.AppConfig.Load();
     private readonly DispatcherTimer _collapseTimer;
     private readonly DispatcherTimer _toastTimer;
@@ -243,13 +256,23 @@ public sealed class MainViewModel : INotifyPropertyChanged
     /// </summary>
     private void RepaintConverterBindings()
     {
+        var now = DateTime.UtcNow;
         var sessions = Sessions.ToList();
         Sessions.Clear();
-        foreach (var s in sessions) Sessions.Add(s);
+        _renderedSessions.Clear();
+        foreach (var s in sessions)
+        {
+            Sessions.Add(s);
+            _renderedSessions.Add(new RenderedSessionRow(
+                SessionContentKey(s), SessionClockKey(s, now), now));
+        }
 
         var usage = Usage.ToList();
         Usage.Clear();
         foreach (var u in usage) Usage.Add(u);
+        _renderedUsageContentKey = UsageContentKey(usage);
+        _renderedUsageClockKey = UsageClockKey(usage, now);
+        _usageRenderedAtUtc = now;
 
         Raise(nameof(StateKind));
         Raise(nameof(ShellState));
@@ -590,15 +613,31 @@ public sealed class MainViewModel : INotifyPropertyChanged
 
     /// <summary>Replaces the rate-limit windows shown in the header (UI thread).</summary>
     public void UpdateUsage(IReadOnlyList<UsageWindow> windows)
+        => UpdateUsage(windows, DateTime.UtcNow);
+
+    internal void UpdateUsage(IReadOnlyList<UsageWindow> windows, DateTime nowUtc)
     {
         try
         {
             var incoming = windows ?? Array.Empty<UsageWindow>();
-            if (UsageMatches(incoming)) return;
+            var contentKey = UsageContentKey(incoming);
+            var clockKey = UsageClockKey(incoming, nowUtc);
+
+            bool contentChanged = Usage.Count != incoming.Count
+                || !string.Equals(contentKey, _renderedUsageContentKey, StringComparison.Ordinal);
+            bool clockDue = !contentChanged
+                && nowUtc - _usageRenderedAtUtc >= StatusRefreshInterval
+                && !string.Equals(clockKey, _renderedUsageClockKey, StringComparison.Ordinal);
+
+            if (!contentChanged && !clockDue) return;
 
             Usage.Clear();
             foreach (var w in incoming)
-                Usage.Add(w);
+                Usage.Add(w with { });
+
+            _renderedUsageContentKey = contentKey;
+            _renderedUsageClockKey = clockKey;
+            _usageRenderedAtUtc = nowUtc;
         }
         catch (Exception ex)
         {
@@ -608,20 +647,15 @@ public sealed class MainViewModel : INotifyPropertyChanged
         Raise(nameof(TightestUsage));
     }
 
-    private bool UsageMatches(IReadOnlyList<UsageWindow> incoming)
-    {
-        if (Usage.Count != incoming.Count) return false;
-        for (int i = 0; i < incoming.Count; i++)
-        {
-            var a = Usage[i];
-            var b = incoming[i];
-            if (!string.Equals(a.Label, b.Label, StringComparison.Ordinal)
-                || !string.Equals(a.PercentText, b.PercentText, StringComparison.Ordinal)
-                || !string.Equals(a.ResetText, b.ResetText, StringComparison.Ordinal))
-                return false;
-        }
-        return true;
-    }
+    private static string UsageContentKey(IReadOnlyList<UsageWindow> windows) =>
+        windows.Count == 0
+            ? ""
+            : string.Join('|', windows.Select(w => $"{w.Label}:{w.UsedPct}:{w.ResetsAtUtc?.Ticks}"));
+
+    private static string UsageClockKey(IReadOnlyList<UsageWindow> windows, DateTime nowUtc) =>
+        windows.Count == 0
+            ? ""
+            : string.Join('|', windows.Select(w => UsageWindow.FormatResetText(w.ResetsAtUtc, nowUtc)));
 
     /// <summary>Flashes a confirmation in the notch for a couple of seconds.</summary>
     private void ShowToast(string text, string kind)
@@ -647,6 +681,9 @@ public sealed class MainViewModel : INotifyPropertyChanged
     private static string? _lastUiSessionLog;
 
     public void UpdateSessions(IReadOnlyList<AgentSession> sessions)
+        => UpdateSessions(sessions, DateTime.UtcNow);
+
+    internal void UpdateSessions(IReadOnlyList<AgentSession> sessions, DateTime nowUtc)
     {
         bool changed = false;
         try
@@ -661,26 +698,44 @@ public sealed class MainViewModel : INotifyPropertyChanged
             if (IsExpanded && Sessions.Count > 0)
                 incoming = InVisibleOrder(incoming);
 
-            var now = DateTime.UtcNow;
             // Reconcile row-by-row instead of Clear()+Add(): an unchanged row
             // keeps its own container (and its hover/press state), so a rebuild
             // no longer destroys the Border the click is landing on.
             for (int i = 0; i < incoming.Count; i++)
             {
+                var item = incoming[i];
+                var contentKey = SessionContentKey(item);
+                var clockKey = SessionClockKey(item, nowUtc);
+
                 if (i >= Sessions.Count)
                 {
-                    Sessions.Add(incoming[i]);
+                    Sessions.Add(item);
+                    _renderedSessions.Add(new RenderedSessionRow(contentKey, clockKey, nowUtc));
                     changed = true;
                 }
-                else if (RowKey(Sessions[i], now) != RowKey(incoming[i], now))
+                else
                 {
-                    Sessions[i] = incoming[i];
-                    changed = true;
+                    var prev = _renderedSessions[i];
+                    bool contentChanged = !string.Equals(prev.ContentKey, contentKey, StringComparison.Ordinal);
+                    bool clockDue = !contentChanged
+                        && nowUtc - prev.RenderedAtUtc >= StatusRefreshInterval
+                        && !string.Equals(prev.ClockKey, clockKey, StringComparison.Ordinal);
+
+                    if (contentChanged || clockDue)
+                    {
+                        // Guarantee a distinct object reference when a cached AgentSession is reused
+                        // so WPF ContentPresenter re-evaluates clock-driven converters.
+                        Sessions[i] = ReferenceEquals(Sessions[i], item) ? item.ShallowCopy() : item;
+                        _renderedSessions[i] = new RenderedSessionRow(contentKey, clockKey, nowUtc);
+                        changed = true;
+                    }
                 }
             }
             while (Sessions.Count > incoming.Count)
             {
-                Sessions.RemoveAt(Sessions.Count - 1);
+                int last = Sessions.Count - 1;
+                Sessions.RemoveAt(last);
+                if (last < _renderedSessions.Count) _renderedSessions.RemoveAt(last);
                 changed = true;
             }
         }
@@ -718,17 +773,26 @@ public sealed class MainViewModel : INotifyPropertyChanged
     }
 
     /// <summary>
-    /// Everything the row template renders, as one string. AgentSession is a
-    /// plain snapshot with no change notification, so a row can only refresh by
-    /// being replaced — this decides when that is actually worth doing. The age
-    /// chip is clock-driven, so it is folded in at minute resolution.
+    /// Non-clock content rendered by the row template. Any change here rebuilds the
+    /// row immediately so status transitions, tool updates, and fresh limit values
+    /// appear without waiting for the clock refresh cadence.
     /// </summary>
-    private static string RowKey(AgentSession s, DateTime now) => string.Join('',
+    private static string SessionContentKey(AgentSession s) => string.Join('\u001f',
         s.SessionId, s.Agent, (int)s.Status, s.ProjectName, s.Cwd, s.Model, s.HostLabel,
         s.CurrentTool, s.CurrentTarget, s.LastMessage, s.TokensSpent, s.IsThinking, s.NeedsApproval,
+        s.StartedUtc.Ticks,
         s.Usage is { Count: > 0 } u ? string.Join(',', u.Select(w => $"{w.Label}:{w.UsedPct}:{w.ResetsAtUtc?.Ticks}")) : "",
-        s.Subagents is { Count: > 0 } subs ? string.Join(',', subs.Select(sa => $"{sa.Id}:{(int)sa.Status}:{sa.Title}:{sa.Model}:{sa.Agent}")) : "",
-        (long)(now - s.StartedUtc).TotalMinutes);
+        s.Subagents is { Count: > 0 } subs ? string.Join(',', subs.Select(sa => $"{sa.Id}:{(int)sa.Status}:{sa.Title}:{sa.Model}:{sa.Agent}:{sa.StartedUtc.Ticks}")) : "");
+
+    /// <summary>
+    /// Clock-driven text rendered by the row template (session age, usage reset
+    /// countdowns, and background-subagent elapsed badges). Evaluated against the
+    /// last-rendered key on the 25s <see cref="StatusRefreshInterval"/>.
+    /// </summary>
+    private static string SessionClockKey(AgentSession s, DateTime nowUtc) => string.Join('\u001f',
+        UI.SessionAgeConverter.FormatAge(s.StartedUtc, nowUtc),
+        s.Usage is { Count: > 0 } u ? string.Join(',', u.Select(w => UsageWindow.FormatResetText(w.ResetsAtUtc, nowUtc))) : "",
+        s.Subagents is { Count: > 0 } subs ? string.Join(',', subs.Select(sa => UI.SubagentModelOrAgentConverter.Format(sa, nowUtc))) : "");
 
     // ---------------------------------------------------------------- hover
 

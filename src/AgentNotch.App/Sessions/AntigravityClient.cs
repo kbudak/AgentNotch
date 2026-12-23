@@ -56,10 +56,10 @@ public sealed class AntigravityClient : IDisposable
     private static readonly TimeSpan SteadyRpcRetryDelay = TimeSpan.FromSeconds(30);
 
     /// <summary>How long quotas and model configs are cached before re-fetching.</summary>
-    private static readonly TimeSpan QuotaRefreshInterval = TimeSpan.FromSeconds(15);
+    internal static readonly TimeSpan QuotaRefreshInterval = TimeSpan.FromSeconds(25);
 
     /// <summary>Retry interval when quotas have not been populated yet.</summary>
-    private static readonly TimeSpan QuotaEmptyRetryInterval = TimeSpan.FromSeconds(3);
+    internal static readonly TimeSpan QuotaEmptyRetryInterval = TimeSpan.FromSeconds(3);
 
     /// <summary>Non-working trajectories idle longer than this are leftovers — drop them.</summary>
     private static readonly TimeSpan TaskKeep = TimeSpan.FromMinutes(10);
@@ -488,13 +488,15 @@ public sealed class AntigravityClient : IDisposable
         }
     }
 
+    internal static bool IsQuotaRefreshDue(DateTime lastFetchedUtc, DateTime nowUtc, bool hasQuotas)
+        => nowUtc - lastFetchedUtc >= (hasQuotas ? QuotaRefreshInterval : QuotaEmptyRetryInterval);
+
     private async Task RefreshQuotasAndConfigsAsync(int port, string token, bool useHttps)
     {
-        var minGap = (_geminiUsage.Count == 0 && _claudeGptUsage.Count == 0)
-            ? QuotaEmptyRetryInterval
-            : QuotaRefreshInterval;
-        if (DateTime.UtcNow - _quotasLastFetchedUtc < minGap) return;
-        _quotasLastFetchedUtc = DateTime.UtcNow;
+        bool hasQuotas = _geminiUsage.Count > 0 || _claudeGptUsage.Count > 0;
+        var now = DateTime.UtcNow;
+        if (!IsQuotaRefreshDue(_quotasLastFetchedUtc, now, hasQuotas)) return;
+        _quotasLastFetchedUtc = now;
 
         try
         {

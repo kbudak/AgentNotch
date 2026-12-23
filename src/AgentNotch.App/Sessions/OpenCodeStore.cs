@@ -455,7 +455,7 @@ public static class OpenCodeStore
         if (string.IsNullOrWhiteSpace(model)) return 0;
         lock (ConfigGate)
         {
-            if (_cachedLimits is null || DateTime.UtcNow - _configReadUtc > TimeSpan.FromSeconds(30))
+            if (_cachedLimits is null || DateTime.UtcNow - _configReadUtc > TimeSpan.FromSeconds(25))
             {
                 _cachedLimits = LoadContextLimits();
                 _configReadUtc = DateTime.UtcNow;

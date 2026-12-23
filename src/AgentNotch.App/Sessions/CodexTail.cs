@@ -50,6 +50,7 @@ public static class CodexTail
     /// </summary>
     private static volatile IReadOnlyList<UsageWindow> _latestUsage = Array.Empty<UsageWindow>();
     private static DateTime _latestUsageMtimeUtc = DateTime.MinValue;
+    private static volatile string _latestUsageDir = "";
 
     /// <summary>Latest known Codex rate-limit windows (5h / 7d), rolled over against <paramref name="nowUtc"/>.</summary>
     public static IReadOnlyList<UsageWindow> GetLatestUsage(string sessionsDir, DateTime nowUtc)
@@ -111,6 +112,10 @@ public static class CodexTail
                     if (!File.Exists(key)) ActivityCache.TryRemove(key, out _);
             }
 
+            var rawItems = new List<ParsedRollout>();
+            IReadOnlyList<UsageWindow> batchUsage = Array.Empty<UsageWindow>();
+            DateTime batchUsageUtc = DateTime.MinValue;
+
             foreach (var file in ListRecentFiles(sessionsDir))
             {
                 var parsed = CollectOneParsed(file.Path, file.MtimeUtc, file.Size, tailBytes);
@@ -120,9 +125,44 @@ public static class CodexTail
                     ? TimeSpan.FromMinutes(45)
                     : IdleKeep;
                 if (nowUtc - session.LastActivityUtc > keep) continue;
-                var usage = session.Usage.Count > 0 ? session.Usage : _latestUsage;
-                if (usage.Count > 0)
-                    session.Usage = ClaudeUsageClient.RollOver(usage, nowUtc);
+                if (session.Usage.Count > 0 && session.LastActivityUtc >= batchUsageUtc)
+                {
+                    batchUsage = session.Usage;
+                    batchUsageUtc = session.LastActivityUtc;
+                }
+                rawItems.Add(parsed);
+            }
+
+            if (batchUsage.Count > 0 && (batchUsageUtc >= _latestUsageMtimeUtc || !string.Equals(_latestUsageDir, sessionsDir, StringComparison.OrdinalIgnoreCase)))
+            {
+                _latestUsage = batchUsage;
+                _latestUsageMtimeUtc = batchUsageUtc;
+                _latestUsageDir = sessionsDir;
+            }
+
+            IReadOnlyList<UsageWindow> dirFallbackUsage = string.Equals(_latestUsageDir, sessionsDir, StringComparison.OrdinalIgnoreCase)
+                ? _latestUsage
+                : Array.Empty<UsageWindow>();
+
+            foreach (var parsed in rawItems)
+            {
+                var session = parsed.Session;
+                IReadOnlyList<UsageWindow> rawUsage = batchUsage.Count > 0 && (session.Usage.Count == 0 || batchUsageUtc > session.LastActivityUtc)
+                    ? batchUsage
+                    : session.Usage.Count > 0
+                        ? session.Usage
+                        : dirFallbackUsage;
+                if (rawUsage.Count > 0)
+                {
+                    var rolled = ClaudeUsageClient.RollOver(rawUsage, nowUtc);
+                    if (!UsageEqual(session.Usage, rolled))
+                    {
+                        var cloned = CloneSession(session);
+                        cloned.Usage = rolled;
+                        items.Add(parsed with { Session = cloned });
+                        continue;
+                    }
+                }
                 items.Add(parsed);
             }
         }
@@ -133,31 +173,16 @@ public static class CodexTail
         return items.OrderByDescending(p => p.Session.LastActivityUtc).ToList();
     }
 
-    private static AgentSession CloneSession(AgentSession s) => new()
+    private static AgentSession CloneSession(AgentSession s) => s.ShallowCopy();
+
+    private static bool UsageEqual(IReadOnlyList<UsageWindow> a, IReadOnlyList<UsageWindow> b)
     {
-        SessionId = s.SessionId,
-        Agent = s.Agent,
-        Host = s.Host,
-        Model = s.Model,
-        Usage = s.Usage,
-        HostLabel = s.HostLabel,
-        StartedUtc = s.StartedUtc,
-        Cwd = s.Cwd,
-        ProjectName = s.ProjectName,
-        Entrypoint = s.Entrypoint,
-        Pid = s.Pid,
-        Status = s.Status,
-        IsThinking = s.IsThinking,
-        NeedsApproval = s.NeedsApproval,
-        CurrentTool = s.CurrentTool,
-        CurrentTarget = s.CurrentTarget,
-        LastMessage = s.LastMessage,
-        TokensSpent = s.TokensSpent,
-        LastActivityUtc = s.LastActivityUtc,
-        NativeId = s.NativeId,
-        ChildNativeIds = s.ChildNativeIds,
-        Subagents = s.Subagents,
-    };
+        if (ReferenceEquals(a, b)) return true;
+        if (a.Count != b.Count) return false;
+        for (int i = 0; i < a.Count; i++)
+            if (a[i] != b[i]) return false;
+        return true;
+    }
 
     // ---------- per-file cache ----------
 

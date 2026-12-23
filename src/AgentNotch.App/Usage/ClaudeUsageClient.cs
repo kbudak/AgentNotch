@@ -14,17 +14,16 @@ public sealed record UsageWindow(string Label, double UsedPct, DateTime? ResetsA
     public string PercentText => ((int)Math.Round(UsedPct)).ToString(CultureInfo.InvariantCulture) + "%";
 
     /// <summary>"2h14m" / "6d14h" — time left before the window resets ("" when unknown).</summary>
-    public string ResetText
+    public string ResetText => FormatResetText(ResetsAtUtc, DateTime.UtcNow);
+
+    internal static string FormatResetText(DateTime? resetsAtUtc, DateTime nowUtc)
     {
-        get
-        {
-            if (ResetsAtUtc is not { } resets) return "";
-            var left = resets - DateTime.UtcNow;
-            if (left <= TimeSpan.Zero) return "now";
-            if (left.TotalDays >= 1) return $"{(int)left.TotalDays}d{left.Hours}h";
-            if (left.TotalHours >= 1) return $"{(int)left.TotalHours}h{left.Minutes}m";
-            return $"{Math.Max(1, (int)left.TotalMinutes)}m";
-        }
+        if (resetsAtUtc is not { } resets) return "";
+        var left = resets - nowUtc;
+        if (left <= TimeSpan.Zero) return "now";
+        if (left.TotalDays >= 1) return $"{(int)left.TotalDays}d{left.Hours}h";
+        if (left.TotalHours >= 1) return $"{(int)left.TotalHours}h{left.Minutes}m";
+        return $"{Math.Max(1, (int)left.TotalMinutes)}m";
     }
 }
 
@@ -34,17 +33,17 @@ public sealed record UsageWindow(string Label, double UsedPct, DateTime? ResetsA
 /// <c>~\.claude\.credentials.json</c> is sent to Anthropic's own usage endpoint.
 /// This is the app's ONLY outbound network call.
 ///
-/// The endpoint rate-limits aggressive polling, so a successful read is reused
-/// for 150s, failures back off for 5 minutes, and the last good snapshot is
-/// persisted so a restart still shows limits instead of a blank header. An
-/// expired token is never refreshed by us — using Claude Code refreshes it.
+/// A successful read is reused for 25s, failures back off for 5 minutes (honoring
+/// Retry-After when longer), and the last good snapshot is persisted so a restart
+/// still shows limits instead of a blank header. An expired token is never
+/// refreshed by us — using Claude Code refreshes it.
 /// Never throws; <see cref="Windows"/> is simply empty when unavailable.
 /// </summary>
 public sealed class ClaudeUsageClient : IDisposable
 {
     private const string UsageUrl = "https://api.anthropic.com/api/oauth/usage";
 
-    private static readonly TimeSpan FreshFor = TimeSpan.FromSeconds(150);
+    internal static readonly TimeSpan FreshFor = TimeSpan.FromSeconds(25);
     private static readonly TimeSpan BackoffFor = TimeSpan.FromMinutes(5);
 
     /// <summary>How often, at most, we ask Claude Code to renew an expired token.</summary>
@@ -108,6 +107,9 @@ public sealed class ClaudeUsageClient : IDisposable
             .ToList();
     }
 
+    internal static bool IsFresh(DateTime fetchedUtc, DateTime nowUtc, int windowCount)
+        => windowCount > 0 && nowUtc - fetchedUtc < FreshFor;
+
     /// <summary>
     /// Requests a refresh. Non-blocking and safe to call every poll: at most one
     /// runs at a time, a fresh snapshot is reused, and failures back off.
@@ -121,7 +123,7 @@ public sealed class ClaudeUsageClient : IDisposable
             {
                 var now = DateTime.UtcNow;
                 if (_refreshing) return;
-                if (_windows.Count > 0 && now - _fetchedUtc < FreshFor) return;
+                if (IsFresh(_fetchedUtc, now, _windows.Count)) return;
                 if (now < _nextTryUtc) return;
                 _refreshing = true;
             }
@@ -160,8 +162,14 @@ public sealed class ClaudeUsageClient : IDisposable
             using var response = await Http.SendAsync(request).ConfigureAwait(false);
             if (!response.IsSuccessStatusCode)
             {
+                var backoff = BackoffFor;
+                if (response.Headers.RetryAfter is { } ra)
+                {
+                    TimeSpan? serverWait = ra.Delta ?? (ra.Date is { } d ? d.UtcDateTime - DateTime.UtcNow : null);
+                    if (serverWait is { } sw && sw > backoff) backoff = sw;
+                }
                 AppLog.Write($"usage: HTTP {(int)response.StatusCode} — backing off");
-                lock (_gate) { _nextTryUtc = DateTime.UtcNow + BackoffFor; }
+                lock (_gate) { _nextTryUtc = DateTime.UtcNow + backoff; }
                 return;
             }
 

@@ -11,14 +11,14 @@ namespace AgentNotch.App.Usage;
 /// <summary>
 /// Reads Cursor's authentication token from %APPDATA%\Cursor\User\globalStorage\state.vscdb
 /// and queries the Cursor period usage endpoint (https://api2.cursor.sh/aiserver.v1.DashboardService/GetCurrentPeriodUsage).
-/// Caches responses for 2 minutes to minimize network traffic. Never throws.
+/// Caches responses for 25 seconds to stay responsive without hammering the endpoint. Never throws.
 /// </summary>
 public static class CursorUsageClient
 {
     private const string RpcUrl =
         "https://api2.cursor.sh/aiserver.v1.DashboardService/GetCurrentPeriodUsage";
 
-    private static readonly TimeSpan FreshFor = TimeSpan.FromSeconds(120);
+    internal static readonly TimeSpan FreshFor = TimeSpan.FromSeconds(25);
     private static readonly TimeSpan MinRefreshInterval = TimeSpan.FromSeconds(5);
     private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(8) };
 
@@ -35,7 +35,7 @@ public static class CursorUsageClient
         get
         {
             RefreshIfDue();
-            return _latestWindows;
+            return ClaudeUsageClient.RollOver(_latestWindows, DateTime.UtcNow);
         }
     }
 
@@ -52,6 +52,9 @@ public static class CursorUsageClient
         Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
         "Cursor", "User", "globalStorage", "state.vscdb");
 
+    internal static bool IsFresh(DateTime fetchedUtc, DateTime nowUtc, int windowCount)
+        => windowCount > 0 && nowUtc - fetchedUtc < FreshFor;
+
     public static void RefreshIfDue()
     {
         try
@@ -61,7 +64,7 @@ public static class CursorUsageClient
                 if (_refreshing) return;
                 var now = DateTime.UtcNow;
                 if (now - _lastAttemptUtc < MinRefreshInterval) return;
-                if (now - _lastFetchedUtc < FreshFor && _latestWindows.Count > 0) return;
+                if (IsFresh(_lastFetchedUtc, now, _latestWindows.Count)) return;
                 _refreshing = true;
                 _lastAttemptUtc = now;
             }

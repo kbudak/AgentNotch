@@ -302,6 +302,7 @@ public sealed class SessionWatcher : IDisposable
     public static string T3Signature(IReadOnlyList<AgentSession> sessions) =>
         string.Join("|", sessions.Select(s =>
             $"{s.SessionId}:{s.Status}:{s.IsThinking}:{s.NeedsApproval}:{s.CurrentTool}:{s.CurrentTarget}:{s.LastMessage}:[" +
+            string.Join(",", s.Usage.Select(w => $"{w.Label}:{w.UsedPct}:{w.ResetsAtUtc?.Ticks}")) + "]:[" +
             string.Join(",", s.Subagents.Select(sa => $"{sa.Id}:{(int)sa.Status}:{sa.Title}")) + "]"));
 
     private void Publish(IReadOnlyList<AgentSession> snapshot)
@@ -427,14 +428,18 @@ public sealed class SessionWatcher : IDisposable
     /// </summary>
     private List<AgentSession> MergeSources(IReadOnlyList<AgentSession> claude, DateTime now)
     {
-        var merged = new List<AgentSession>(claude);
+        var merged = new List<AgentSession>(claude.Count);
         var claudeUsage = ClaudeUsageClient.SharedWindows;
+        bool reusedClaude = ReferenceEquals(claude, _lastClaude);
 
-        foreach (var session in claude)
+        foreach (var rawSession in claude)
         {
+            var session = reusedClaude ? rawSession.ShallowCopy() : rawSession;
+            merged.Add(session);
+
             if (string.IsNullOrEmpty(session.Model))
                 session.Model = "Claude 3.7";
-            if (session.Usage.Count == 0 && claudeUsage.Count > 0)
+            if (claudeUsage.Count > 0)
                 session.Usage = claudeUsage;
 
             if (session.Entrypoint == "claude-desktop")
@@ -531,17 +536,22 @@ public sealed class SessionWatcher : IDisposable
             if (t3.Count > 0)
             {
                 merged = MergeT3Sessions(merged, t3);
-                foreach (var s in merged)
+                var geminiUsage = AntigravityClient.LatestGeminiUsage;
+                for (int i = 0; i < merged.Count; i++)
                 {
-                    if (s.Host == "t3code" && s.Usage.Count == 0)
+                    var s = merged[i];
+                    if (s.Host != "t3code") continue;
+                    IReadOnlyList<UsageWindow>? freshUsage = null;
+                    if (string.Equals(s.Agent, "claude", StringComparison.OrdinalIgnoreCase) && claudeUsage.Count > 0)
+                        freshUsage = claudeUsage;
+                    else if (string.Equals(s.Agent, "antigravity", StringComparison.OrdinalIgnoreCase) && geminiUsage.Count > 0)
+                        freshUsage = geminiUsage;
+
+                    if (freshUsage is not null && !ReferenceEquals(s.Usage, freshUsage))
                     {
-                        if (string.Equals(s.Agent, "claude", StringComparison.OrdinalIgnoreCase) && claudeUsage.Count > 0)
-                            s.Usage = claudeUsage;
-                        else if (string.Equals(s.Agent, "antigravity", StringComparison.OrdinalIgnoreCase))
-                        {
-                            var gu = AntigravityClient.LatestGeminiUsage;
-                            if (gu.Count > 0) s.Usage = gu;
-                        }
+                        var copy = s.ShallowCopy();
+                        copy.Usage = freshUsage;
+                        merged[i] = copy;
                     }
                 }
             }

@@ -105,4 +105,30 @@ public sealed class AgentSession
 
     /// <summary>Delegated subagents associated with this session (empty when none).</summary>
     public IReadOnlyList<SubagentInfo> Subagents { get; set; } = Array.Empty<SubagentInfo>();
+
+    internal AgentSession ShallowCopy() => new()
+    {
+        SessionId = SessionId,
+        Agent = Agent,
+        Host = Host,
+        Model = Model,
+        Usage = Usage,
+        HostLabel = HostLabel,
+        StartedUtc = StartedUtc,
+        Cwd = Cwd,
+        ProjectName = ProjectName,
+        Entrypoint = Entrypoint,
+        Pid = Pid,
+        Status = Status,
+        IsThinking = IsThinking,
+        NeedsApproval = NeedsApproval,
+        CurrentTool = CurrentTool,
+        CurrentTarget = CurrentTarget,
+        LastMessage = LastMessage,
+        TokensSpent = TokensSpent,
+        LastActivityUtc = LastActivityUtc,
+        NativeId = NativeId,
+        ChildNativeIds = ChildNativeIds,
+        Subagents = Subagents,
+    };
 }

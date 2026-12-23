@@ -690,18 +690,22 @@ public sealed class SessionAgeConverter : IValueConverter
     {
         try
         {
-            if (value is AgentSession s && s.StartedUtc != default)
-            {
-                var age = DateTime.UtcNow - s.StartedUtc;
-                if (age < TimeSpan.Zero) age = TimeSpan.Zero;
-                if (age.TotalMinutes < 1) return "now";
-                if (age.TotalMinutes < 60) return $"{(int)age.TotalMinutes}m";
-                if (age.TotalHours < 24) return $"{(int)age.TotalHours}h";
-                return $"{(int)age.TotalDays}d";
-            }
+            if (value is AgentSession s)
+                return FormatAge(s.StartedUtc, DateTime.UtcNow);
         }
         catch { /* fall through */ }
         return "";
+    }
+
+    internal static string FormatAge(DateTime startedUtc, DateTime nowUtc)
+    {
+        if (startedUtc == default) return "";
+        var age = nowUtc - startedUtc;
+        if (age < TimeSpan.Zero) age = TimeSpan.Zero;
+        if (age.TotalMinutes < 1) return "now";
+        if (age.TotalMinutes < 60) return $"{(int)age.TotalMinutes}m";
+        if (age.TotalHours < 24) return $"{(int)age.TotalHours}h";
+        return $"{(int)age.TotalDays}d";
     }
 
     public object ConvertBack(object? value, Type targetType, object? parameter, CultureInfo culture)
@@ -823,12 +827,14 @@ public sealed class SubagentStatusBrushConverter : IValueConverter
 public sealed class SubagentModelOrAgentConverter : IValueConverter
 {
     public object Convert(object? value, Type targetType, object? parameter, CultureInfo culture)
+        => value is SubagentInfo s ? Format(s, DateTime.UtcNow) : "";
+
+    internal static string Format(SubagentInfo s, DateTime nowUtc)
     {
-        if (value is not SubagentInfo s) return "";
         if (string.Equals(s.Agent, "bg-cmd", StringComparison.OrdinalIgnoreCase))
-            return FormatBgBadge("bg cmd", s);
+            return FormatBgBadge("bg cmd", s, nowUtc);
         if (string.Equals(s.Agent, "bg-monitor", StringComparison.OrdinalIgnoreCase))
-            return FormatBgBadge("monitor", s);
+            return FormatBgBadge("monitor", s, nowUtc);
         if (!string.IsNullOrWhiteSpace(s.Model)) return s.Model;
         return s.Agent?.Trim().ToLowerInvariant() switch
         {
@@ -841,11 +847,11 @@ public sealed class SubagentModelOrAgentConverter : IValueConverter
         };
     }
 
-    private static string FormatBgBadge(string label, SubagentInfo s)
+    private static string FormatBgBadge(string label, SubagentInfo s, DateTime nowUtc)
     {
         if (s.Status == SessionStatus.Working && s.StartedUtc != default)
         {
-            var elapsed = DateTime.UtcNow - s.StartedUtc;
+            var elapsed = nowUtc - s.StartedUtc;
             if (elapsed >= TimeSpan.FromHours(1))
                 return $"{label} · {(int)elapsed.TotalHours}h {elapsed.Minutes}m";
             if (elapsed >= TimeSpan.FromMinutes(1))
